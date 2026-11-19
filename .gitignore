@@ -1,0 +1,13 @@
+# Pico SDK / CMake build output
+build/
+cmake-build-*/
+*.uf2
+*.elf
+*.bin
+*.hex
+*.dis
+*.map
+
+# OS clutter
+.DS_Store
+Thumbs.db
