@@ -36,8 +36,21 @@ pico_generate_pio_header(ToF_3D_Scanner ${CMAKE_CURRENT_LIST_DIR}/VGA/hsync.pio)
 pico_generate_pio_header(ToF_3D_Scanner ${CMAKE_CURRENT_LIST_DIR}/VGA/vsync.pio)
 pico_generate_pio_header(ToF_3D_Scanner ${CMAKE_CURRENT_LIST_DIR}/VGA/rgb.pio)
 
+# shared VL53L4CD driver (also used by vl53l4cd_test)
+set(VL53L4CD_DIR ${CMAKE_CURRENT_LIST_DIR}/../lib/vl53l4cd)
+
 # must match with executable name and source file names
-target_sources(ToF_3D_Scanner PRIVATE scanner.c VGA/vga16_graphics_v3.c)
+target_sources(ToF_3D_Scanner PRIVATE
+               scanner.c
+               tof_sensor.c
+               VGA/vga16_graphics_v3.c
+               ${VL53L4CD_DIR}/vl53l4cd.c)
+target_include_directories(ToF_3D_Scanner PRIVATE ${VL53L4CD_DIR})
+
+# printf/getchar go to USB serial (ToF stream); UART0 stays the display
+# command console. USB also lets picotool reboot the board for flashing.
+pico_enable_stdio_usb(ToF_3D_Scanner 1)
+pico_enable_stdio_uart(ToF_3D_Scanner 1)
 
 # must match with executable name
 target_link_libraries(  ToF_3D_Scanner
@@ -48,6 +61,7 @@ target_link_libraries(  ToF_3D_Scanner
                         pico_sync
                         pico_bootsel_via_double_reset
                         hardware_sync
+                        hardware_i2c
                         hardware_pio
                         hardware_dma
                         hardware_adc

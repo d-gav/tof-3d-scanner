@@ -22,7 +22,11 @@ project(VL53L4CD_Test C CXX ASM)
 
 pico_sdk_init()
 
-add_executable(VL53L4CD_Test tof_test.c vl53l4cd.c)
+# shared VL53L4CD driver (also used by scanner_display)
+set(VL53L4CD_DIR ${CMAKE_CURRENT_LIST_DIR}/../lib/vl53l4cd)
+
+add_executable(VL53L4CD_Test tof_test.c ${VL53L4CD_DIR}/vl53l4cd.c)
+target_include_directories(VL53L4CD_Test PRIVATE ${VL53L4CD_DIR})
 
 target_link_libraries(VL53L4CD_Test
                       pico_stdlib

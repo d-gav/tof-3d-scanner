@@ -9,9 +9,11 @@
  * converted to cylindrical coordinates about the turntable axis (r, theta, z)
  * and rendered as a rotating 3D point cloud on the VGA screen.
  *
- * For now there is no hardware: core 1 runs a SIMULATED scan of a made-up
+ * The point cloud is still a SIMULATED scan: core 1 scans a made-up
  * vase-shaped object and feeds fake ToF readings through the exact same
- * add_scan_point() path the real sensor will use. To switch to real hardware,
+ * add_scan_point() path the real sensor will use. The real VL53L4CD is read
+ * live (tof_sensor.c) and shown on the HUD + streamed over USB serial, but is
+ * not plotted yet -- that comes with the motors. To switch to real hardware,
  * replace fake_tof_reading() and the "move motors" step in protothread_scan().
  *
  * GEOMETRY (top view)
@@ -36,6 +38,8 @@
  *  - GPIO 11 ---> Elevation encoder B (RC low-passed, read for direction)
  *  - GPIO 12 ---> Zoom encoder A      (IRQ on falling edge)
  *  - GPIO 13 ---> Zoom encoder B      (RC low-passed, read for direction)
+ *  - GPIO 4  ---> VL53L4CD SDA (I2C0)  \  Adafruit breakout: VIN -> 3V3(OUT),
+ *  - GPIO 5  ---> VL53L4CD SCL (I2C0)  /  GND -> GND, XSHUT/GPIO1 unconnected
  *
  * ROTARY ENCODERS -- the camera sits on a sphere, always aimed at the object
  *  - yaw:       moves the camera around the turntable axis (stops auto-spin;
@@ -49,7 +53,13 @@
  *  - 2 x 153.6 kBytes of RAM (double-buffered frame)
  *  - ~70 kBytes of RAM for the point cloud
  *
- * SERIAL COMMANDS (115200 baud, USB or UART)
+ * SERIAL -- two consoles:
+ *  UART0 (GPIO 0/1, 115200): display commands below
+ *  USB serial: live ToF readings + statistics; keys t (timing budget),
+ *              v (per-reading output), r (reset stats), h (help).
+ *              USB also lets picotool reboot the board to flash it.
+ *
+ * DISPLAY COMMANDS (UART0)
  *  - s          toggle auto-spin of the view
  *  - r          restart the scan
  *  - y <deg>    set view yaw   (also stops auto-spin)
@@ -76,6 +86,7 @@
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
 #include "pico/sync.h"
+#include "pico/stdio_uart.h"
 // Include hardware libraries
 #include "hardware/sync.h"
 #include "hardware/pio.h"
@@ -83,6 +94,8 @@
 #include "hardware/clocks.h"
 // Include protothreads
 #include "pt_cornell_rp2040_v1_4.h"
+// Real ToF sensor (live readout only for now)
+#include "tof_sensor.h"
 
 #define PI_F      3.14159265f
 #define DEG2RAD   (PI_F / 180.0f)
@@ -654,6 +667,78 @@ static void draw_dots_and_marker(void)
     drawCircle(scr_x[ll][ls], scr_y[ll][ls], 5, WHITE) ;
 }
 
+// ==================================================
+// === ToF distance-vs-time plot (2D overlay, lower left)
+// ==================================================
+// Same idea as the PID helicopter's IMU plots: one pixel column per sample
+// from a ring buffer, oldest on the left, newest on the right. Valid
+// readings are joined with a green line; readings the sensor flags invalid
+// are red dots (clamped to the top if they're beyond the axis).
+#define TOFPLOT_LEFT    48                    // x of the first sample column
+#define TOFPLOT_BOTTOM  446                   // y of 0 mm
+#define TOFPLOT_HEIGHT  100                   // px for TOFPLOT_MAX_MM
+#define TOFPLOT_MAX_MM  400                   // ~1/3 of the sensor's 1300 mm range
+#define TOFPLOT_TOP     (TOFPLOT_BOTTOM - TOFPLOT_HEIGHT)
+
+static int tofplot_y(uint16_t mm)
+{
+  int v = mm > TOFPLOT_MAX_MM ? TOFPLOT_MAX_MM : mm ;
+  return TOFPLOT_BOTTOM - (v * TOFPLOT_HEIGHT) / TOFPLOT_MAX_MM ;
+}
+
+static void draw_tof_plot(void)
+{
+  static char buf[48] ;
+  // black backing box so the plot reads over the wireframe
+  fillRect(TOFPLOT_LEFT - 44, TOFPLOT_TOP - 14,
+           TOF_HIST_LEN + 52, TOFPLOT_HEIGHT + 30, BLACK) ;
+
+  // axes, ticks and labels
+  drawVLine(TOFPLOT_LEFT - 2, TOFPLOT_TOP, TOFPLOT_HEIGHT + 1, CYAN) ;
+  drawHLine(TOFPLOT_LEFT - 2, TOFPLOT_BOTTOM + 1, TOF_HIST_LEN + 2, CYAN) ;
+  for (int i = 0; i <= 4; i++) {
+    int mm = i * TOFPLOT_MAX_MM / 4 ;
+    int y = tofplot_y(mm) ;
+    drawHLine(TOFPLOT_LEFT - 6, y, 4, CYAN) ;
+    snprintf(buf, sizeof(buf), "%4d", mm) ;
+    drawTextGLCD(TOFPLOT_LEFT - 34, y - 3, buf, CYAN, BLACK) ;
+  }
+  // time span of the window: one sample per timing budget
+  float span_s = TOF_HIST_LEN * (tof_live.budget_ms ? tof_live.budget_ms : 50) / 1000.0f ;
+  snprintf(buf, sizeof(buf), "-%.0f s", span_s) ;
+  drawTextGLCD(TOFPLOT_LEFT - 2, TOFPLOT_BOTTOM + 4, buf, CYAN, BLACK) ;
+  drawTextGLCD(TOFPLOT_LEFT + TOF_HIST_LEN - 18, TOFPLOT_BOTTOM + 4, "now", CYAN, BLACK) ;
+
+  if (!tof_live.present) {
+    drawTextGLCD(TOFPLOT_LEFT, TOFPLOT_TOP - 12,
+                 "ToF not detected (SDA=GPIO4 SCL=GPIO5)", RED, BLACK) ;
+  }
+  else {
+    snprintf(buf, sizeof(buf), "ToF distance (mm)  now %u", tof_live.distance_mm) ;
+    drawTextGLCD(TOFPLOT_LEFT, TOFPLOT_TOP - 12, buf, WHITE, BLACK) ;
+  }
+
+  // data, oldest -> newest
+  int k = tof_hist_head ;              // oldest slot
+  bool prev_ok = false ;
+  int  prev_x = 0, prev_y = 0 ;
+  for (int i = 0; i < TOF_HIST_LEN; i++) {
+    uint8_t flag = tof_hist_flag[k] ;
+    int x = TOFPLOT_LEFT + i ;
+    if (flag == TOF_HIST_VALID) {
+      int y = tofplot_y(tof_hist_mm[k]) ;
+      if (prev_ok) fast_line(prev_x, prev_y, x, y, GREEN) ;
+      else         drawPixel(x, y, GREEN) ;
+      prev_ok = true ; prev_x = x ; prev_y = y ;
+    }
+    else {
+      if (flag == TOF_HIST_BAD) drawPixel(x, tofplot_y(tof_hist_mm[k]), RED) ;
+      prev_ok = false ;
+    }
+    k = (k + 1 == TOF_HIST_LEN) ? 0 : k + 1 ;
+  }
+}
+
 static void draw_hud(void)
 {
   static char buf[96] ;
@@ -681,6 +766,8 @@ static void draw_hud(void)
            (unsigned long)t_wire1, (unsigned long)t_dots,
            (unsigned long)t_hud) ;
   drawTextGLCD(10, 54, buf, WHITE, BLACK) ;
+  // live distance-vs-time plot of the real ToF sensor
+  draw_tof_plot() ;
   drawTextGLCD(10, 466, "knobs: yaw/elev/zoom   serial: s=spin r=rescan m=mode n=noise",
                MED_GREEN, BLACK) ;
   // height color legend
@@ -880,10 +967,27 @@ static PT_THREAD (protothread_wire_helper(struct pt *pt))
   PT_END(pt);
 }
 
+// ==================================================
+// === ToF sensor thread (core 1)
+// ==================================================
+// Polls the VL53L4CD for new readings; tof_service() never waits for a
+// measurement. A read costs ~0.5 ms of I2C traffic every timing budget
+// (50 ms default), which can briefly delay the wireframe helper.
+static PT_THREAD (protothread_tof(struct pt *pt))
+{
+  PT_BEGIN(pt);
+  while (1) {
+    tof_service() ;
+    PT_YIELD_usec(2000) ;
+  }
+  PT_END(pt);
+}
+
 void core1_main()
 {
   pt_add_thread(protothread_wire_helper) ;
   pt_add_thread(protothread_scan) ;
+  pt_add_thread(protothread_tof) ;
   pt_schedule_start ;
 }
 
@@ -894,9 +998,16 @@ int main()
 {
   set_sys_clock_khz(150000, true) ;
   stdio_init_all() ;
+  // Keep UART0 for the display command console (protothreads talks to the
+  // UART directly) and send printf/getchar to USB only, so the ToF stream
+  // doesn't flood the command prompt.
+  stdio_set_driver_enabled(&stdio_uart, false) ;
 
   // initialize VGA
   initVGA() ;
+
+  // bring up the ToF sensor before the schedulers start (init blocks ~20 ms)
+  tof_init() ;
 
   // rotary encoder IRQ is registered on core 0 (same core as the renderer)
   encoder_init() ;
