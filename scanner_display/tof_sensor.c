@@ -20,10 +20,6 @@
 
 volatile tof_live_t tof_live ;
 
-volatile uint16_t tof_hist_mm[TOF_HIST_LEN] ;
-volatile uint8_t  tof_hist_flag[TOF_HIST_LEN] ;
-volatile int      tof_hist_head = 0 ;
-
 static VL53L4CD_Dev_t dev = { .i2c = TOF_I2C_PORT,
                               .addr = VL53L4CD_DEFAULT_I2C_ADDR_7BIT } ;
 
@@ -179,11 +175,6 @@ void tof_service(void)
   tof_live.signal_kcps  = r.signal_rate_kcps ;
   tof_live.ambient_kcps = r.ambient_rate_kcps ;
   tof_live.count        = tof_live.count + 1 ;
-
-  int h = tof_hist_head ;
-  tof_hist_mm[h]   = r.distance_mm ;
-  tof_hist_flag[h] = (r.range_status == 0) ? TOF_HIST_VALID : TOF_HIST_BAD ;
-  tof_hist_head    = (h + 1 == TOF_HIST_LEN) ? 0 : h + 1 ;
 
   if (verbose) {
     printf("%5u mm  status %3u %-24s sigma %3u mm  signal %5u kcps  ambient %4u kcps\n",

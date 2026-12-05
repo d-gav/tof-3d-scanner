@@ -8,7 +8,7 @@ Target board: Raspberry Pi Pico 2 (RP2350). Built with Pico SDK 2.3.1 through th
 
 | Folder | What it is | Status |
 |---|---|---|
-| [`scanner_display/`](scanner_display/) | The main firmware. VGA point-cloud / wireframe viewer with 3 rotary encoders for the camera, plus live readings from the real VL53L4CD (on-screen and over USB serial). The point cloud is still a **simulated** scan until the motors are in. | Working |
+| [`scanner_display/`](scanner_display/) | The main firmware. Live scanner: spins the turntable, reads the VL53L4CD, and steps the carriage up level by level, and draws the scan as a 3D point cloud / wireframe on VGA, with 3 rotary encoders for the camera. | Working |
 | [`vl53l4cd_test/`](vl53l4cd_test/) | Standalone sensor bring-up and noise characterization: readings and statistics over USB serial, no display. | Working |
 | [`lib/vl53l4cd/`](lib/vl53l4cd/) | VL53L4CD driver shared by both projects. | |
 
@@ -25,6 +25,7 @@ cmake --build scanner_display/build
 |---|---|---|
 | 0, 1 | UART0 TX/RX (display command console) | scanner_display |
 | 2 | Turntable DRV8825 STEP (PWM) | scanner_display |
+| 6, 7 | Carriage DRV8825 STEP, DIR | scanner_display |
 | 4, 5 | I2C0 SDA/SCL: VL53L4CD | both |
 | 10, 11 | Elevation encoder A, B (B is RC low-passed) | scanner_display |
 | 12, 13 | Zoom encoder A, B (B is RC low-passed) | scanner_display |
@@ -33,17 +34,17 @@ cmake --build scanner_display/build
 
 ## scanner_display
 
-- **Data:** samples are stored in a `[height level][turntable step]` grid (40 × 72). `add_scan_point(level, step, height_mm, angle_rad, tof_mm)` converts a raw reading to `r = SENSOR_TO_AXIS_MM - tof`. A miss leaves its cell empty.
+- **Data:** samples are stored in a `[height level][turntable step]` grid (40 × 72). Each ToF reading is tagged with the turntable angle at the middle of its measurement and filed into that angle's 5° slot of the ring at the carriage's current level (z / 4 mm), overwriting the previous revolution. `add_scan_point()` converts the reading to `r = sensor_to_axis_mm - tof`. Invalid readings, or readings at or past the axis, leave the slot empty. To fill every slot at ~20 readings/s, keep the table at or below ~16 rpm (about `f 440`).
 - **Rendering:** 640×480, 16 colors, double-buffered at 60 fps. The wireframe connects each point to its neighbor around the ring and the one above it. Edges that jump more than `EDGE_BREAK_MM` are dropped (outliers and depth discontinuities). Core 0 and core 1 each draw half of the screen's rows.
 - **Camera:** sits on a sphere aimed at the object. Yaw (GPIO 14/15), elevation (10/11) and zoom (12/13) encoders.
-- **Real ToF sensor:** `tof_sensor.c` reads the VL53L4CD on core 1 without blocking. A small distance-vs-time plot (0–400 mm, last 240 readings, about 12 s) is drawn over the lower left of the 3D view: valid readings are a green line, invalid ones are red dots. The readings are **not** added to the point cloud yet. If the sensor is unplugged, it retries every 2 s.
-- **Turntable motor:** `turntable.c` drives a DRV8825 with a hardware-PWM STEP signal on GPIO 2 (from `motor_code/pwm-demo.c`): the PWM frequency is the step rate. A PWM wrap interrupt counts steps, so the screen shows the turntable angle. It starts stopped; `f <hz>` on UART0 sets the rate (10–6000, 0 = stop). Set `TT_MICROSTEPS` and `TT_GEAR_RATIO` in `turntable.h` to match the hardware. DIR and MODE are wired externally. The carriage (z) motor isn't driven yet.
+- **Real ToF sensor:** `tof_sensor.c` reads the VL53L4CD on core 1 without blocking. If the sensor is unplugged, a red warning appears on screen and it retries every 2 s.
+- **Turntable motor:** `turntable.c` drives a DRV8825 with a hardware-PWM STEP signal on GPIO 2 (from `motor_code/pwm-demo.c`): the PWM frequency is the step rate. A PWM wrap interrupt counts steps, so the screen shows the turntable angle. It starts at 100 Hz; `f <hz>` on UART0 sets the rate (10–6000, 0 = stop). `c <steps>` trims the STEP pulses per table revolution at run time (default 1600, `TT_STEPS_PER_TABLE_REV` in `turntable.h`), and `a <mm>` sets the sensor-face-to-axis distance (default 235 mm, `SENSOR_TO_AXIS_MM` in `scanner.c`). DIR and MODE are wired externally.
+- **Carriage motor:** `carriage.c` drives a second DRV8825 (STEP GPIO 6, DIR GPIO 7). A repeating timer generates and counts every STEP pulse, so moves are exact and the carriage can come back down. There's no limit switch: z = 0 is wherever the carriage is at power-up, or wherever `o` was last sent. Calibrated at 200 steps/mm (`u 5` moves exactly 5 mm); `z <steps/mm>` changes it at run time, and `CAR_DIR_UP` in `carriage.h` sets which DIR level moves up.
+- **Scanning:** a scan starts by itself at power-up/reset (`g` restarts it). It clears the point cloud, moves to z = 0, then at each level waits one full turntable revolution and steps up 5 mm, up to the scan top: default 50 mm (wire length), set with `t <mm>` up to 200 mm. Lowering `t` mid-scan stops the climb. At the end it returns to z = 0 and holds the result; `r` goes back to live. `x` aborts and returns to z = 0. Readings are only filed while the carriage is stopped. **The carriage must be at the bottom before power-up or reset**, since that position becomes z = 0.
 - **Two serial consoles:**
-  - UART0 (GPIO 0/1, 115200), display commands: `s` toggle spin · `r` rescan · `m` dots/wireframe mode · `n` simulated sensor noise preset · `y <deg>` / `p <deg>` set yaw / pitch · `f <hz>` turntable step rate.
+  - UART0 (GPIO 0/1, 115200), commands: `s` toggle spin · `r` clear the ring · `m` dots/wireframe mode · `y <deg>` / `p <deg>` set yaw / pitch · `f <hz>` turntable step rate · `a <mm>` sensor-to-axis distance · `c <steps>` steps per table revolution · `g` scan · `x` abort · `u <mm>` jog · `o` set z = 0 · `z <steps/mm>` carriage calibration · `t <mm>` scan top · `l <n>` levels per scan.
   - USB serial, ToF stream: every reading plus a statistics line every 50 valid readings. Keys: `t` timing budget · `v` per-reading output on/off · `r` reset stats · `h` help. USB also lets `picotool load -f` flash without pressing BOOTSEL.
 - **On-screen timing:** total draw time vs. the 16.7 ms budget, overrun count, and a per-stage breakdown.
-- **Hooking up real hardware:** replace `fake_tof_reading()` and the "REAL HARDWARE GOES HERE" block in `protothread_scan()`.
-
 ## vl53l4cd_test
 
 - **Wiring:** VIN → 3V3(OUT), GND → GND, SDA → GPIO 4, SCL → GPIO 5. Leave XSHUT and GPIO1 unconnected.

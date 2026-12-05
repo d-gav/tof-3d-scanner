@@ -44,6 +44,7 @@ target_sources(ToF_3D_Scanner PRIVATE
                scanner.c
                tof_sensor.c
                turntable.c
+               carriage.c
                VGA/vga16_graphics_v3.c
                ${VL53L4CD_DIR}/vl53l4cd.c)
 target_include_directories(ToF_3D_Scanner PRIVATE ${VL53L4CD_DIR})

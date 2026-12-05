@@ -12,9 +12,7 @@
 #include "hardware/irq.h"
 #include "hardware/sync.h"
 
-#define STEPS_PER_TABLE_REV \
-  ((float)TT_MOTOR_STEPS_PER_REV * TT_MICROSTEPS * TT_GEAR_RATIO)
-
+static volatile float steps_per_table_rev = TT_STEPS_PER_TABLE_REV ;
 static uint slice_num ;
 static uint pwm_channel ;
 static volatile uint32_t steps ;
@@ -85,7 +83,17 @@ float turntable_rate_hz(void)
 
 float turntable_rpm(void)
 {
-  return actual_hz * 60.0f / STEPS_PER_TABLE_REV ;
+  return actual_hz * 60.0f / steps_per_table_rev ;
+}
+
+void turntable_set_steps_per_rev(float s)
+{
+  steps_per_table_rev = s ;
+}
+
+float turntable_steps_per_rev(void)
+{
+  return steps_per_table_rev ;
 }
 
 uint32_t turntable_steps(void)
@@ -96,5 +104,5 @@ uint32_t turntable_steps(void)
 float turntable_angle_deg(void)
 {
   uint32_t s = steps ;
-  return fmodf((float)s * (360.0f / STEPS_PER_TABLE_REV), 360.0f) ;
+  return fmodf((float)s * (360.0f / steps_per_table_rev), 360.0f) ;
 }

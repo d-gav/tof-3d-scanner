@@ -41,14 +41,6 @@ typedef struct {
 
 extern volatile tof_live_t tof_live ;
 
-// ring buffer for the plot; tof_hist_head is the oldest slot (next to be written)
-#define TOF_HIST_LEN  240
-#define TOF_HIST_EMPTY  0
-#define TOF_HIST_VALID  1
-#define TOF_HIST_BAD    2
-extern volatile uint16_t tof_hist_mm[TOF_HIST_LEN] ;
-extern volatile uint8_t  tof_hist_flag[TOF_HIST_LEN] ;
-extern volatile int      tof_hist_head ;
 
 bool tof_init(void) ;
 void tof_service(void) ;

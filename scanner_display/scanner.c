@@ -9,21 +9,30 @@
  * converted to cylindrical coordinates about the turntable axis (r, theta, z)
  * and rendered as a rotating 3D point cloud on the VGA screen.
  *
- * The point cloud is still a SIMULATED scan: core 1 scans a made-up
- * vase-shaped object and feeds fake ToF readings through the exact same
- * add_scan_point() path the real sensor will use. The real VL53L4CD is read
- * live (tof_sensor.c), drawn as a distance-vs-time plot and streamed over USB
- * serial, but is not added to the point cloud yet -- that comes with the
- * motors. To switch to real hardware, replace fake_tof_reading() and the
- * "move motors" step in protothread_scan().
+ * LIVE scan: the turntable spins (f <hz>) and every VL53L4CD reading is
+ * tagged with the turntable angle and stored in that angle's slot of the ring
+ * at the carriage's current level (only while the carriage is stopped).
+ * A scan runs automatically at power-up/reset ("g" restarts it): clear, go to
+ * z = 0, one revolution per level, step up Z_STEP_MM (5 mm), repeat up to the
+ * scan top (SCAN_TOP_MM_DEFAULT, "t <mm>", max Z_MAX_MM = 200 mm), then return
+ * to z = 0 and hold the result.
+ * The sensor also streams over USB serial.
  *
  * GEOMETRY (top view)
  *
  *            turntable axis
- *                 (+)  <------ SENSOR_TO_AXIS_MM ------>  [ToF]
+ *                 (+)  <------ sensor_to_axis_mm ------>  [ToF]
  *            object surface at radius r
  *
- *     tof reading = SENSOR_TO_AXIS_MM - r    =>    r = SENSOR_TO_AXIS_MM - tof
+ *     tof reading = sensor_to_axis_mm - r    =>    r = sensor_to_axis_mm - tof
+ *
+ *  Measure the sensor face -> turntable axis distance and set it with
+ *  "a <mm>" (default SENSOR_TO_AXIS_MM). Readings at or past the axis are
+ *  treated as misses.
+ *
+ *  Angular resolution: the ring has STEPS_PER_REV slots (5 deg). The sensor
+ *  gives ~20 readings/s at a 50 ms budget, so to hit every slot the table
+ *  must turn <= 100 deg/s (~16 rpm, about f 440 at 1600 steps/rev).
  *
  * HARDWARE CONNECTIONS
  *  - GPIO 16 ---> VGA Hsync
@@ -42,9 +51,14 @@
  *  - GPIO 4  ---> VL53L4CD SDA (I2C0)  \  Adafruit breakout: VIN -> 3V3(OUT),
  *  - GPIO 5  ---> VL53L4CD SCL (I2C0)  /  GND -> GND, XSHUT/GPIO1 unconnected
  *  - GPIO 2  ---> Turntable DRV8825 STEP (PWM); RESET/SLEEP high, DIR/MODE external
+ *  - GPIO 6  ---> Carriage DRV8825 STEP
+ *  - GPIO 7  ---> Carriage DRV8825 DIR;  RESET/SLEEP high, MODE external
  *
  * TURNTABLE (turntable.c): PWM frequency = step rate; a PWM wrap interrupt
- * counts steps to track the angle. The carriage (z) motor is fixed for now.
+ * counts steps to track the angle.
+ * CARRIAGE (carriage.c): timer-driven STEP pulses, counted, so moves are exact.
+ * No limit switch: z = 0 is the power-up position (or set with "o"), so the
+ * carriage must be at the bottom before power-up or reset.
  *
  * ROTARY ENCODERS -- the camera sits on a sphere, always aimed at the object
  *  - yaw:       moves the camera around the turntable axis (stops auto-spin;
@@ -66,12 +80,20 @@
  *
  * DISPLAY COMMANDS (UART0)
  *  - s          toggle auto-spin of the view
- *  - r          restart the scan
+ *  - r          clear the point cloud and go back to live filing (a finished scan is held)
  *  - y <deg>    set view yaw   (also stops auto-spin)
  *  - p <deg>    set view pitch (0 = side view, 90 = top view)
  *  - m          cycle display mode (dots / wireframe / wireframe + dots)
- *  - n          cycle simulated sensor noise (ideal / typical / rough), rescans
- *  - f <hz>     turntable step rate (10-6000, 0 = stop; starts stopped)
+ *  - f <hz>     turntable step rate (10-6000, 0 = stop; starts at TURNTABLE_START_HZ)
+ *  - a <mm>     sensor face -> turntable axis distance (clears the ring)
+ *  - c <steps>  trim STEP pulses per turntable revolution (default TT_STEPS_PER_TABLE_REV)
+ *  - g          start a scan (needs the turntable running)
+ *  - x          abort the scan and return the carriage to z = 0
+ *  - u <mm>     jog the carriage (negative = down), no limits
+ *  - o          call the current carriage position z = 0
+ *  - z <s/mm>   carriage steps per mm
+ *  - t <mm>     top of the scan (0..Z_MAX_MM); lowering it mid-scan stops the climb
+ *  - l <n>      levels per scan (1..Z_LEVELS), same thing in levels
  *
  * POINT STORAGE
  *  Samples live in a [height level][turntable step] grid, so every point
@@ -97,19 +119,23 @@
 #include "pt_cornell_rp2040_v1_4.h"
 #include "tof_sensor.h"
 #include "turntable.h"
+#include "carriage.h"
 
 #define PI_F      3.14159265f
 #define DEG2RAD   (PI_F / 180.0f)
 #define RAD2DEG   (180.0f / PI_F)
 
 // ---- scan geometry ----
-#define SENSOR_TO_AXIS_MM   150.0f  // ToF sensor face -> turntable center
-#define STEPS_PER_REV       72      // 5 deg per step
-#define Z_STEP_MM           4.0f
-#define Z_LEVELS            40
-#define Z_MAX_MM            (Z_LEVELS * Z_STEP_MM)
-#define MAX_POINTS          (STEPS_PER_REV * Z_LEVELS)
-#define SAMPLE_PERIOD_US    2500    // simulated time per sample
+#define SENSOR_TO_AXIS_MM   235.0f  // default; change at run time with "a <mm>"
+#define TURNTABLE_START_HZ  100u    // step rate at power-up; "f 0" stops
+#define STEPS_PER_REV       72      // 5 deg per slot
+#define Z_STEP_MM           5.0f
+#define Z_LEVELS            41               // z = 0, 5, ... 200 mm
+#define Z_MAX_MM            ((Z_LEVELS - 1) * Z_STEP_MM)
+#define SCAN_TOP_MM_DEFAULT 50.0f            // limited by wire length for now; "t <mm>" at run time
+#define SCAN_LEVELS_DEFAULT ((int)(SCAN_TOP_MM_DEFAULT / Z_STEP_MM) + 1)
+#define SETTLE_US           200000           // after each carriage move
+#define TOF_MISS            8190.0f          // forces add_scan_point to drop the cell
 
 // ---- 3D view ----
 #define SCREEN_CX       320
@@ -132,13 +158,20 @@ typedef struct {
 } scan_point_t ;
 
 static scan_point_t grid[Z_LEVELS][STEPS_PER_REV] ;
-static volatile int  num_points = 0 ;
-static volatile bool restart_request = false ;
-static volatile bool scan_done = false ;
-static volatile float cur_z = 0.0f ;
-static volatile float cur_angle = 0.0f ;
-static volatile int  last_level = -1 ;
-static volatile int  last_step  = -1 ;
+static volatile int   num_points = 0 ;           // valid cells
+static volatile int   last_level = -1 ;
+static volatile int   last_step  = -1 ;
+static volatile float sensor_to_axis_mm = SENSOR_TO_AXIS_MM ;
+static volatile bool  clear_request = false ;    // set on core 0, handled on core 1
+
+enum { SCAN_IDLE, SCAN_RUN, SCAN_ABORT, SCAN_RETURN } ;
+static const char *scan_state_names[] = { "idle", "scanning", "aborting", "returning" } ;
+static volatile int   scan_state = SCAN_IDLE ;
+static volatile bool  scan_start_request = false ;
+static volatile int   scan_levels = SCAN_LEVELS_DEFAULT ;
+static volatile int   scan_level = 0 ;
+static volatile float scan_rev_frac = 0.0f ;     // progress through this level's revolution
+static volatile bool  scan_hold = false ;        // finished scan is frozen until r or g
 
 // projected once per frame, shared by every edge touching the point
 static short scr_x[Z_LEVELS][STEPS_PER_REV] ;
@@ -152,7 +185,7 @@ static float view_yaw   = 30.0f ;   // deg
 static float view_pitch = 25.0f ;   // deg, positive = looking down
 static float cam_dist   = CAM_DIST_MM ;
 static bool  auto_spin  = true ;
-static int   view_mode  = MODE_WIRE ;
+static int   view_mode  = MODE_WIRE_DOTS ;
 static uint32_t draw_us = 0 ;
 static uint32_t draw_max_us = 0 ;   // worst over the last second
 static uint32_t overruns = 0 ;
@@ -249,10 +282,14 @@ bool add_scan_point(int level, int step,
   if (level < 0 || level >= Z_LEVELS || step < 0 || step >= STEPS_PER_REV)
     return false ;
   scan_point_t *p = &grid[level][step] ;
+  bool was_valid = p->valid ;
   p->valid = false ;
-  if (tof_mm <= 0.0f || tof_mm >= SENSOR_TO_AXIS_MM) return false ;
+  if (tof_mm <= 0.0f || tof_mm >= sensor_to_axis_mm) {
+    if (was_valid) num_points = num_points - 1 ;
+    return false ;
+  }
 
-  p->r     = SENSOR_TO_AXIS_MM - tof_mm ;
+  p->r     = sensor_to_axis_mm - tof_mm ;
   p->theta = angle_rad ;
   p->z     = height_mm ;
   // turntable at +theta means the fixed sensor sees the object at -theta
@@ -262,7 +299,7 @@ bool add_scan_point(int level, int step,
 
   __dmb() ;   // point fully written before core 0 sees valid
   p->valid = true ;
-  num_points = num_points + 1 ;
+  if (!was_valid) num_points = num_points + 1 ;
   last_level = level ;
   last_step  = step ;
   return true ;
@@ -276,102 +313,6 @@ static void clear_scan(void)
   num_points = 0 ;
   last_level = -1 ;
   last_step  = -1 ;
-}
-
-// ---- simulated object + ToF sensor ----
-static float fake_object_radius(float z, float theta)
-{
-  float zn = z / Z_MAX_MM ;
-  float r  = 30.0f
-           + 18.0f * sinf(zn * 1.6f * PI_F)       // belly
-           + 14.0f * zn * zn * zn                 // flared lip
-           +  5.0f * cosf(4.0f * theta) ;         // ridges
-  return r ;
-}
-
-typedef struct {
-  const char *name ;
-  float sigma_mm ;       // noise std dev at normal incidence
-  float sigma_per_mm ;   // extra std dev per mm of range
-  float bias_mm ;        // uncalibrated offset
-  float fov_half_deg ;   // beam half-angle (0 = thin ray)
-  float p_outlier ;      // chance of a long multipath reading
-  float p_dropout ;      // chance of no return at normal incidence
-  bool  quantize ;       // whole-mm output like the real sensor
-} tof_profile_t ;
-
-static const tof_profile_t tof_profiles[] = {
-  // name       sigma  /mm    bias  fov   outlier dropout quant
-  { "ideal",    0.0f,  0.0f,  0.0f, 0.0f,  0.0f,   0.0f,  false },
-  { "typical",  1.5f,  0.01f, 2.0f, 4.0f,  0.005f, 0.002f, true },
-  { "rough",    3.0f,  0.03f, 5.0f, 10.0f, 0.03f,  0.01f,  true },
-} ;
-#define N_TOF_PROFILES (sizeof(tof_profiles) / sizeof(tof_profiles[0]))
-static volatile int tof_profile = 1 ;
-
-#define TOF_OUT_OF_RANGE 8190.0f        // what VL53 parts report on no return
-
-static float rand_uniform(void)
-{
-  return rand() / (float)RAND_MAX ;
-}
-
-static float rand_gauss(void)            // Box-Muller
-{
-  float u1 = (rand() + 1.0f) / ((float)RAND_MAX + 2.0f) ;   // never 0
-  float u2 = rand_uniform() ;
-  return sqrtf(-2.0f * logf(u1)) * cosf(2.0f * PI_F * u2) ;
-}
-
-static float fake_tof_reading(float height_mm, float angle_rad)
-{
-  const tof_profile_t *tp = &tof_profiles[tof_profile] ;
-  float th = -angle_rad ;
-  float r  = fake_object_radius(height_mm, th) ;
-  float d  = SENSOR_TO_AXIS_MM - r ;
-
-  // cos(incidence) from the surface slope (numerical derivatives)
-  float dr_dth = (fake_object_radius(height_mm, th + 0.01f)
-                - fake_object_radius(height_mm, th - 0.01f)) / 0.02f ;
-  float dr_dz  = (fake_object_radius(height_mm + 0.5f, th)
-                - fake_object_radius(height_mm - 0.5f, th)) / 1.0f ;
-  float t1 = dr_dth / r ;
-  float cos_inc = 1.0f / sqrtf(1.0f + t1 * t1 + dr_dz * dr_dz) ;
-
-  float p_drop = tp->p_dropout ;
-  if (tp->p_dropout > 0.0f && cos_inc < 0.5f) p_drop += (0.5f - cos_inc) ;
-  if (rand_uniform() < p_drop) return TOF_OUT_OF_RANGE ;
-
-  // wide beam: weighted average over a 3x3 fan of rays
-  if (tp->fov_half_deg > 0.0f) {
-    float spread = tanf(tp->fov_half_deg * DEG2RAD) * d ;
-    float sum = 0.0f, wsum = 0.0f ;
-    for (int i = -1; i <= 1; i++) {
-      for (int j = -1; j <= 1; j++) {
-        float z_ray = height_mm + j * spread ;
-        if (z_ray < 0.0f || z_ray > Z_MAX_MM) continue ;
-        float th_ray = th + (i * spread) / r ;
-        float w = (i == 0 ? 2.0f : 1.0f) * (j == 0 ? 2.0f : 1.0f) ;
-        sum  += w * (SENSOR_TO_AXIS_MM - fake_object_radius(z_ray, th_ray)) ;
-        wsum += w ;
-      }
-    }
-    if (wsum > 0.0f) d = sum / wsum ;
-  }
-
-  if (rand_uniform() < tp->p_outlier) {
-    d += 20.0f + 150.0f * rand_uniform() ;
-  }
-  else {
-    float c = cos_inc < 0.2f ? 0.2f : cos_inc ;
-    float sigma = (tp->sigma_mm + tp->sigma_per_mm * d) / c ;
-    d += sigma * rand_gauss() ;
-  }
-
-  d += tp->bias_mm ;
-  if (tp->quantize) d = roundf(d) ;
-  if (d < 0.0f) d = 0.0f ;
-  return d ;
 }
 
 // ---- projection ----
@@ -566,82 +507,16 @@ static void draw_dots_and_marker(void)
   t_dots = time_us_32() - mark ;
 
   int ll = last_level, ls = last_step ;
-  if (!scan_done && ll >= 0 && ls >= 0 && scr_ok[ll][ls])
+  if (ll >= 0 && ls >= 0 && scr_ok[ll][ls])
     drawCircle(scr_x[ll][ls], scr_y[ll][ls], 5, WHITE) ;
-}
-
-// ---- ToF distance-vs-time plot (lower left) ----
-#define TOFPLOT_LEFT    48
-#define TOFPLOT_BOTTOM  446                   // y of 0 mm
-#define TOFPLOT_HEIGHT  100
-#define TOFPLOT_MAX_MM  400                   // ~1/3 of the sensor's 1300 mm range
-#define TOFPLOT_TOP     (TOFPLOT_BOTTOM - TOFPLOT_HEIGHT)
-
-static int tofplot_y(uint16_t mm)
-{
-  int v = mm > TOFPLOT_MAX_MM ? TOFPLOT_MAX_MM : mm ;
-  return TOFPLOT_BOTTOM - (v * TOFPLOT_HEIGHT) / TOFPLOT_MAX_MM ;
-}
-
-static void draw_tof_plot(void)
-{
-  static char buf[48] ;
-  fillRect(TOFPLOT_LEFT - 44, TOFPLOT_TOP - 14,
-           TOF_HIST_LEN + 52, TOFPLOT_HEIGHT + 30, BLACK) ;
-
-  drawVLine(TOFPLOT_LEFT - 2, TOFPLOT_TOP, TOFPLOT_HEIGHT + 1, CYAN) ;
-  drawHLine(TOFPLOT_LEFT - 2, TOFPLOT_BOTTOM + 1, TOF_HIST_LEN + 2, CYAN) ;
-  for (int i = 0; i <= 4; i++) {
-    int mm = i * TOFPLOT_MAX_MM / 4 ;
-    int y = tofplot_y(mm) ;
-    drawHLine(TOFPLOT_LEFT - 6, y, 4, CYAN) ;
-    snprintf(buf, sizeof(buf), "%4d", mm) ;
-    drawTextGLCD(TOFPLOT_LEFT - 34, y - 3, buf, CYAN, BLACK) ;
-  }
-  // one sample per timing budget
-  float span_s = TOF_HIST_LEN * (tof_live.budget_ms ? tof_live.budget_ms : 50) / 1000.0f ;
-  snprintf(buf, sizeof(buf), "-%.0f s", span_s) ;
-  drawTextGLCD(TOFPLOT_LEFT - 2, TOFPLOT_BOTTOM + 4, buf, CYAN, BLACK) ;
-  drawTextGLCD(TOFPLOT_LEFT + TOF_HIST_LEN - 18, TOFPLOT_BOTTOM + 4, "now", CYAN, BLACK) ;
-
-  if (!tof_live.present) {
-    drawTextGLCD(TOFPLOT_LEFT, TOFPLOT_TOP - 12,
-                 "ToF not detected (SDA=GPIO4 SCL=GPIO5)", RED, BLACK) ;
-  }
-  else {
-    snprintf(buf, sizeof(buf), "ToF distance (mm)  now %u", tof_live.distance_mm) ;
-    drawTextGLCD(TOFPLOT_LEFT, TOFPLOT_TOP - 12, buf, WHITE, BLACK) ;
-  }
-
-  int k = tof_hist_head ;              // oldest slot
-  bool prev_ok = false ;
-  int  prev_x = 0, prev_y = 0 ;
-  for (int i = 0; i < TOF_HIST_LEN; i++) {
-    uint8_t flag = tof_hist_flag[k] ;
-    int x = TOFPLOT_LEFT + i ;
-    if (flag == TOF_HIST_VALID) {
-      int y = tofplot_y(tof_hist_mm[k]) ;
-      if (prev_ok) fast_line(prev_x, prev_y, x, y, GREEN) ;
-      else         drawPixel(x, y, GREEN) ;
-      prev_ok = true ; prev_x = x ; prev_y = y ;
-    }
-    else {
-      if (flag == TOF_HIST_BAD) drawPixel(x, tofplot_y(tof_hist_mm[k]), RED) ;
-      prev_ok = false ;
-    }
-    k = (k + 1 == TOF_HIST_LEN) ? 0 : k + 1 ;
-  }
 }
 
 static void draw_hud(void)
 {
   static char buf[96] ;
-  snprintf(buf, sizeof(buf), "ToF 3D Scanner  (simulated sensor: %s)",
-           tof_profiles[tof_profile].name) ;
-  drawTextGLCD(10, 6, buf, WHITE, BLACK) ;
-  snprintf(buf, sizeof(buf), "points %4d/%d   z %5.1f mm   angle %5.1f deg   %s",
-           num_points, MAX_POINTS, cur_z, cur_angle * RAD2DEG,
-           scan_done ? "DONE" : "scanning") ;
+  drawTextGLCD(10, 6, "ToF 3D Scanner  (live)", WHITE, BLACK) ;
+  snprintf(buf, sizeof(buf), "points %4d/%d   sensor->axis %d mm",
+           num_points, scan_levels * STEPS_PER_REV, (int)sensor_to_axis_mm) ;
   drawTextGLCD(10, 18, buf, WHITE, BLACK) ;
   snprintf(buf, sizeof(buf), "view yaw %5.1f  elev %5.1f  dist %4d mm  %-10s  mode %s",
            view_yaw, view_pitch, (int)cam_dist, auto_spin ? "(spinning)" : "",
@@ -660,15 +535,28 @@ static void draw_hud(void)
   drawTextGLCD(10, 54, buf, WHITE, BLACK) ;
   float tt_hz = turntable_rate_hz() ;
   if (tt_hz > 0.0f)
-    snprintf(buf, sizeof(buf), "turntable %6.1f Hz  %5.1f rpm  angle %5.1f deg  steps %lu",
+    snprintf(buf, sizeof(buf), "turntable %6.1f Hz  %5.2f rpm  angle %5.1f deg  %.1f st/rev",
              tt_hz, turntable_rpm(), turntable_angle_deg(),
-             (unsigned long)turntable_steps()) ;
+             turntable_steps_per_rev()) ;
   else
-    snprintf(buf, sizeof(buf), "turntable stopped  angle %5.1f deg  steps %lu  (f <hz> to run)",
-             turntable_angle_deg(), (unsigned long)turntable_steps()) ;
+    snprintf(buf, sizeof(buf), "turntable stopped  angle %5.1f deg  %.1f st/rev  (f <hz> to run)",
+             turntable_angle_deg(), turntable_steps_per_rev()) ;
   drawTextGLCD(10, 66, buf, tt_hz > 0.0f ? GREEN : WHITE, BLACK) ;
-  draw_tof_plot() ;
-  drawTextGLCD(10, 466, "knobs: yaw/elev/zoom   serial: s=spin r=rescan m=mode n=noise f=turntable",
+  int st = scan_state ;
+  if (st == SCAN_RUN)
+    snprintf(buf, sizeof(buf), "carriage z %6.1f mm %s  scan level %d/%d (top %.0f mm)  rev %3d%%",
+             carriage_z_mm(), carriage_busy() ? "moving" : "      ",
+             scan_level + 1, scan_levels, (scan_levels - 1) * Z_STEP_MM,
+             (int)(scan_rev_frac * 100.0f)) ;
+  else
+    snprintf(buf, sizeof(buf), "carriage z %6.1f mm %s  scan %s  (top %.0f mm)",
+             carriage_z_mm(), carriage_busy() ? "moving" : "      ",
+             (st == SCAN_IDLE && scan_hold) ? "done, held (r = live)" : scan_state_names[st],
+             (scan_levels - 1) * Z_STEP_MM) ;
+  drawTextGLCD(10, 78, buf, st == SCAN_IDLE ? WHITE : YELLOW, BLACK) ;
+  if (!tof_live.present)
+    drawTextGLCD(10, 90, "ToF not detected (SDA=GPIO4 SCL=GPIO5), retrying", RED, BLACK) ;
+  drawTextGLCD(10, 466, "g=scan x=abort t=top u=jog o=zero z=st/mm f=hz a=axis c=st/rev m=mode r=clear",
                MED_GREEN, BLACK) ;
   for (int i = 0; i < (int)N_PALETTE; i++) {
     fillRect(612, 440 - i * 16, 14, 14, height_palette[i]) ;
@@ -761,19 +649,17 @@ static PT_THREAD (protothread_serial(struct pt *pt))
   sprintf(pt_serial_out_buffer, "ToF 3D Scanner -- VGA point cloud\n\r");
   serial_write ;
   while (1) {
-    sprintf(pt_serial_out_buffer, "cmd (s | r | m | n | y <deg> | p <deg> | f <hz>): ");
+    sprintf(pt_serial_out_buffer, "cmd (g x t <mm> | u <mm> o z <s/mm> l <n> | f <hz> a <mm> c <steps> | s r m y p): ");
     serial_write ;
     serial_read ;
     cmd = 0 ;
-    int n = sscanf(pt_serial_in_buffer, " %c %f", &cmd, &val) ;
+    char *in = pt_serial_in_buffer ;
+    while (*in && (*in < '!' || *in > '~')) in++ ;   // skip stray control chars
+    int n = sscanf(in, "%c %f", &cmd, &val) ;
     switch (cmd) {
       case 's': auto_spin = !auto_spin ; break ;
-      case 'r': restart_request = true ; break ;
+      case 'r': clear_request = true ; scan_hold = false ; break ;
       case 'm': view_mode = (view_mode + 1) % N_MODES ; break ;
-      case 'n':
-        tof_profile = (tof_profile + 1) % N_TOF_PROFILES ;
-        restart_request = true ;
-        break ;
       case 'y':
         if (n == 2) { view_yaw = fmodf(val, 360.0f) ; auto_spin = false ; }
         break ;
@@ -796,42 +682,92 @@ static PT_THREAD (protothread_serial(struct pt *pt))
         }
         serial_write ;
         break ;
+      case 'a':
+        if (n == 2 && val > 0.0f && val < 1300.0f) {
+          sensor_to_axis_mm = val ;
+          clear_request = true ;
+          sprintf(pt_serial_out_buffer, "sensor->axis = %.0f mm (ring cleared)\n\r", val) ;
+        }
+        else {
+          sprintf(pt_serial_out_buffer, "a <mm>: sensor face to turntable axis, 1-1299\n\r") ;
+        }
+        serial_write ;
+        break ;
+      case 'c':
+        if (n == 2 && val >= 100.0f && val <= 100000.0f) {
+          turntable_set_steps_per_rev(val) ;
+          sprintf(pt_serial_out_buffer, "steps/rev = %.1f\n\r", val) ;
+        }
+        else {
+          sprintf(pt_serial_out_buffer, "c <steps>: STEP pulses per table turn, 100-100000 (now %.1f)\n\r",
+                  turntable_steps_per_rev()) ;
+        }
+        serial_write ;
+        break ;
+      case 'g':
+        if (scan_state != SCAN_IDLE)
+          sprintf(pt_serial_out_buffer, "scan already %s\n\r", scan_state_names[scan_state]) ;
+        else if (turntable_rate_hz() <= 0.0f)
+          sprintf(pt_serial_out_buffer, "start the turntable first (f <hz>)\n\r") ;
+        else {
+          scan_start_request = true ;
+          sprintf(pt_serial_out_buffer, "scan: %d levels x %.0f mm\n\r", scan_levels, Z_STEP_MM) ;
+        }
+        serial_write ;
+        break ;
+      case 'x':
+        if (scan_state == SCAN_RUN) scan_state = SCAN_ABORT ;
+        break ;
+      case 'u':
+        if (n == 2 && scan_state == SCAN_IDLE && carriage_jog_mm(val))
+          sprintf(pt_serial_out_buffer, "jog %+.1f mm\n\r", val) ;
+        else
+          sprintf(pt_serial_out_buffer, "u <mm>: only while idle and not moving\n\r") ;
+        serial_write ;
+        break ;
+      case 'o':
+        if (scan_state == SCAN_IDLE && !carriage_busy()) {
+          carriage_set_zero() ;
+          sprintf(pt_serial_out_buffer, "carriage z = 0 here\n\r") ;
+        }
+        else
+          sprintf(pt_serial_out_buffer, "o: only while idle and not moving\n\r") ;
+        serial_write ;
+        break ;
+      case 'z':
+        if (n == 2 && val >= 1.0f && val <= 20000.0f && scan_state == SCAN_IDLE) {
+          carriage_set_steps_per_mm(val) ;
+          sprintf(pt_serial_out_buffer, "carriage steps/mm = %.1f\n\r", val) ;
+        }
+        else
+          sprintf(pt_serial_out_buffer, "z <steps/mm>: 1-20000, while idle (now %.1f)\n\r",
+                  carriage_steps_per_mm()) ;
+        serial_write ;
+        break ;
+      case 'l':
+        if (n == 2 && val >= 1.0f && val <= Z_LEVELS) {
+          scan_levels = (int)val ;
+          sprintf(pt_serial_out_buffer, "%d levels, top %.0f mm\n\r",
+                  scan_levels, (scan_levels - 1) * Z_STEP_MM) ;
+        }
+        else
+          sprintf(pt_serial_out_buffer, "l <n>: 1-%d (now %d)\n\r", Z_LEVELS, scan_levels) ;
+        serial_write ;
+        break ;
+      case 't':
+        if (n == 2 && val >= 0.0f && val <= Z_MAX_MM) {
+          scan_levels = (int)(val / Z_STEP_MM + 0.001f) + 1 ;
+          sprintf(pt_serial_out_buffer, "scan top %.0f mm (%d levels)\n\r",
+                  (scan_levels - 1) * Z_STEP_MM, scan_levels) ;
+        }
+        else
+          sprintf(pt_serial_out_buffer, "t <mm>: 0-%.0f (now %.0f)\n\r",
+                  Z_MAX_MM, (scan_levels - 1) * Z_STEP_MM) ;
+        serial_write ;
+        break ;
       default:
         sprintf(pt_serial_out_buffer, "unknown command\n\r");
         serial_write ;
-    }
-  }
-  PT_END(pt);
-}
-
-// ---- scan thread (core 1) ----
-static PT_THREAD (protothread_scan(struct pt *pt))
-{
-  PT_BEGIN(pt);
-  static int level, step ;
-  while (1) {
-    restart_request = false ;
-    scan_done = false ;
-    clear_scan() ;
-
-    for (level = 0; level < Z_LEVELS && !restart_request; level++) {
-      for (step = 0; step < STEPS_PER_REV && !restart_request; step++) {
-        float z     = level * Z_STEP_MM ;
-        float angle = step * (2.0f * PI_F / STEPS_PER_REV) ;
-
-        // REAL HARDWARE GOES HERE: move steppers to angle / z, settle, read ToF
-        float tof = fake_tof_reading(z, angle) ;
-
-        add_scan_point(level, step, z, angle, tof) ;
-        cur_z = z ;
-        cur_angle = angle ;
-        PT_YIELD_usec(SAMPLE_PERIOD_US) ;
-      }
-    }
-
-    if (!restart_request) {
-      scan_done = true ;
-      PT_YIELD_UNTIL(pt, restart_request) ;
     }
   }
   PT_END(pt);
@@ -852,13 +788,73 @@ static PT_THREAD (protothread_wire_helper(struct pt *pt))
   PT_END(pt);
 }
 
-// ---- ToF sensor thread (core 1) ----
+// ---- ToF thread (core 1): reads the sensor and files each reading into the ring ----
+static void file_reading(void)
+{
+  if (carriage_busy()) return ;   // sensor is between levels
+  if (scan_hold || scan_state == SCAN_ABORT || scan_state == SCAN_RETURN) return ;
+  float z = carriage_z_mm() ;
+  int level = (int)lroundf(z / Z_STEP_MM) ;
+  if (level < 0 || level >= Z_LEVELS) return ;
+
+  // the reading spans the whole timing budget; tag it with the angle at its middle
+  float deg_per_s = turntable_rpm() * 6.0f ;
+  float angle = turntable_angle_deg() - deg_per_s * tof_live.budget_ms * 0.0005f ;
+  angle = fmodf(angle + 360.0f, 360.0f) ;
+  int step = (int)lroundf(angle * STEPS_PER_REV / 360.0f) % STEPS_PER_REV ;
+  float tof = (tof_live.range_status == 0) ? (float)tof_live.distance_mm : TOF_MISS ;
+  add_scan_point(level, step, z, step * (2.0f * PI_F / STEPS_PER_REV), tof) ;
+}
+
 static PT_THREAD (protothread_tof(struct pt *pt))
 {
   PT_BEGIN(pt);
+  static uint32_t last_count = 0 ;
   while (1) {
+    if (clear_request) { clear_request = false ; clear_scan() ; }
     tof_service() ;
+    if (tof_live.count != last_count) {
+      last_count = tof_live.count ;
+      file_reading() ;
+    }
     PT_YIELD_usec(2000) ;
+  }
+  PT_END(pt);
+}
+
+// ---- scan sequencer (core 1) ----
+static PT_THREAD (protothread_scan(struct pt *pt))
+{
+  PT_BEGIN(pt);
+  static uint32_t rev_start ;
+  while (1) {
+    PT_YIELD_UNTIL(pt, scan_start_request) ;
+    scan_start_request = false ;
+    scan_hold = false ;
+    scan_state = SCAN_RUN ;
+    clear_scan() ;
+    carriage_move_to_mm(0.0f) ;
+    PT_YIELD_UNTIL(pt, !carriage_busy()) ;
+
+    for (scan_level = 0; scan_level < scan_levels && scan_state == SCAN_RUN; scan_level++) {
+      scan_rev_frac = 0.0f ;
+      carriage_move_to_mm(scan_level * Z_STEP_MM) ;
+      PT_YIELD_UNTIL(pt, !carriage_busy()) ;
+      PT_YIELD_usec(SETTLE_US) ;
+      rev_start = turntable_steps() ;
+      while (scan_state == SCAN_RUN) {
+        scan_rev_frac = (turntable_steps() - rev_start) / turntable_steps_per_rev() ;
+        if (scan_rev_frac >= 1.0f) break ;
+        PT_YIELD_usec(10000) ;
+      }
+    }
+
+    scan_hold = true ;
+    scan_state = SCAN_RETURN ;
+    PT_YIELD_UNTIL(pt, !carriage_busy()) ;
+    carriage_move_to_mm(0.0f) ;
+    PT_YIELD_UNTIL(pt, !carriage_busy()) ;
+    scan_state = SCAN_IDLE ;
   }
   PT_END(pt);
 }
@@ -866,8 +862,8 @@ static PT_THREAD (protothread_tof(struct pt *pt))
 void core1_main()
 {
   pt_add_thread(protothread_wire_helper) ;
-  pt_add_thread(protothread_scan) ;
   pt_add_thread(protothread_tof) ;
+  pt_add_thread(protothread_scan) ;
   pt_schedule_start ;
 }
 
@@ -882,6 +878,9 @@ int main()
   tof_init() ;   // blocks ~20 ms, so before the schedulers start
   encoder_init() ;
   turntable_init() ;   // PWM wrap IRQ lands on core 0
+  turntable_set_rate(TURNTABLE_START_HZ) ;
+  carriage_init() ;   // z = 0 wherever the carriage is now
+  scan_start_request = true ;   // scan starts at power-up / reset
 
   sem_init(&sem_wire_start, 0, 1) ;
   sem_init(&sem_wire_done, 0, 1) ;
