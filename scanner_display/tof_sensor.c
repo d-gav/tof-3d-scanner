@@ -15,13 +15,13 @@
 
 #define TOF_I2C_PORT      i2c0
 #define TOF_I2C_BAUD      400000
-#define RETRY_PERIOD_US   2000000   // look for a missing sensor every 2 s
-#define STATS_WINDOW      50        // valid readings per statistics line
+#define RETRY_PERIOD_US   2000000
+#define STATS_WINDOW      50        // valid readings per stats line
 
 volatile tof_live_t tof_live ;
 
 volatile uint16_t tof_hist_mm[TOF_HIST_LEN] ;
-volatile uint8_t  tof_hist_flag[TOF_HIST_LEN] ;   // all TOF_HIST_EMPTY at boot
+volatile uint8_t  tof_hist_flag[TOF_HIST_LEN] ;
 volatile int      tof_hist_head = 0 ;
 
 static VL53L4CD_Dev_t dev = { .i2c = TOF_I2C_PORT,
@@ -33,7 +33,7 @@ static int  budget_idx = 3 ;          // 50 ms (ST default)
 static bool verbose = true ;
 static uint32_t last_retry_us ;
 
-// ---- rolling statistics (Welford), same as vl53l4cd_test ----
+// rolling stats (Welford's algorithm)
 static int    n_valid, n_total ;
 static double s_mean, s_m2 ;
 static int    d_min, d_max ;
@@ -85,8 +85,7 @@ const char *tof_status_str(uint8_t s)
   return vl53l4cd_status_str(s) ;
 }
 
-// Detect + initialise + start ranging. Blocks ~20 ms when the sensor is
-// there; returns quickly (I2C NACK) when it isn't.
+// blocks ~20 ms if the sensor is there; returns at once (I2C NACK) if not
 static bool bring_up(void)
 {
   uint16_t id = 0 ;
@@ -116,9 +115,9 @@ bool tof_init(void)
   i2c_init(TOF_I2C_PORT, TOF_I2C_BAUD) ;
   gpio_set_function(TOF_I2C_SDA_PIN, GPIO_FUNC_I2C) ;
   gpio_set_function(TOF_I2C_SCL_PIN, GPIO_FUNC_I2C) ;
-  gpio_pull_up(TOF_I2C_SDA_PIN) ;      // breakout has its own pull-ups too
+  gpio_pull_up(TOF_I2C_SDA_PIN) ;
   gpio_pull_up(TOF_I2C_SCL_PIN) ;
-  sleep_ms(10) ;                       // sensor boot time after power-up
+  sleep_ms(10) ;                       // sensor boot time
 
   tof_live.present = bring_up() ;
   last_retry_us = time_us_32() ;
@@ -138,7 +137,7 @@ static void set_budget(int idx)
 
 static void handle_keys(void)
 {
-  int c = getchar_timeout_us(0) ;      // USB serial only (see main)
+  int c = getchar_timeout_us(0) ;      // USB only; UART stdio is disabled in main
   if (c == PICO_ERROR_TIMEOUT) return ;
   switch (c) {
     case 't': if (tof_live.present) set_budget((budget_idx + 1) % N_BUDGETS) ; break ;
@@ -181,7 +180,6 @@ void tof_service(void)
   tof_live.ambient_kcps = r.ambient_rate_kcps ;
   tof_live.count        = tof_live.count + 1 ;
 
-  // append to the plot history
   int h = tof_hist_head ;
   tof_hist_mm[h]   = r.distance_mm ;
   tof_hist_flag[h] = (r.range_status == 0) ? TOF_HIST_VALID : TOF_HIST_BAD ;

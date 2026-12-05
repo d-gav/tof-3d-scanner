@@ -83,7 +83,6 @@ static void stats_print(void)
          n_valid, n_total, n_total ? 100.0 * n_valid / n_total : 0.0,
          mean, sd, d_min, d_max, secs > 0 ? n_total / secs : 0.0f,
          (unsigned long)budgets_ms[budget_idx]) ;
-  // non-valid statuses seen in this window
   for (int s = 1; s < 256; s++)
     if (status_counts[s])
       printf("   status %3d x%-4d (%s)\n", s, status_counts[s], vl53l4cd_status_str(s)) ;

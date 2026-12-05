@@ -24,6 +24,7 @@ cmake --build scanner_display/build
 | GPIO | Use | Project |
 |---|---|---|
 | 0, 1 | UART0 TX/RX (display command console) | scanner_display |
+| 2 | Turntable DRV8825 STEP (PWM) | scanner_display |
 | 4, 5 | I2C0 SDA/SCL: VL53L4CD | both |
 | 10, 11 | Elevation encoder A, B (B is RC low-passed) | scanner_display |
 | 12, 13 | Zoom encoder A, B (B is RC low-passed) | scanner_display |
@@ -36,8 +37,9 @@ cmake --build scanner_display/build
 - **Rendering:** 640×480, 16 colors, double-buffered at 60 fps. The wireframe connects each point to its neighbor around the ring and the one above it. Edges that jump more than `EDGE_BREAK_MM` are dropped (outliers and depth discontinuities). Core 0 and core 1 each draw half of the screen's rows.
 - **Camera:** sits on a sphere aimed at the object. Yaw (GPIO 14/15), elevation (10/11) and zoom (12/13) encoders.
 - **Real ToF sensor:** `tof_sensor.c` reads the VL53L4CD on core 1 without blocking. A small distance-vs-time plot (0–400 mm, last 240 readings, about 12 s) is drawn over the lower left of the 3D view: valid readings are a green line, invalid ones are red dots. The readings are **not** added to the point cloud yet. If the sensor is unplugged, it retries every 2 s.
+- **Turntable motor:** `turntable.c` drives a DRV8825 with a hardware-PWM STEP signal on GPIO 2 (from `motor_code/pwm-demo.c`): the PWM frequency is the step rate. A PWM wrap interrupt counts steps, so the screen shows the turntable angle. It starts stopped; `f <hz>` on UART0 sets the rate (10–6000, 0 = stop). Set `TT_MICROSTEPS` and `TT_GEAR_RATIO` in `turntable.h` to match the hardware. DIR and MODE are wired externally. The carriage (z) motor isn't driven yet.
 - **Two serial consoles:**
-  - UART0 (GPIO 0/1, 115200), display commands: `s` toggle spin · `r` rescan · `m` dots/wireframe mode · `n` simulated sensor noise preset · `y <deg>` / `p <deg>` set yaw / pitch.
+  - UART0 (GPIO 0/1, 115200), display commands: `s` toggle spin · `r` rescan · `m` dots/wireframe mode · `n` simulated sensor noise preset · `y <deg>` / `p <deg>` set yaw / pitch · `f <hz>` turntable step rate.
   - USB serial, ToF stream: every reading plus a statistics line every 50 valid readings. Keys: `t` timing budget · `v` per-reading output on/off · `r` reset stats · `h` help. USB also lets `picotool load -f` flash without pressing BOOTSEL.
 - **On-screen timing:** total draw time vs. the 16.7 ms budget, overrun count, and a per-stage breakdown.
 - **Hooking up real hardware:** replace `fake_tof_reading()` and the "REAL HARDWARE GOES HERE" block in `protothread_scan()`.

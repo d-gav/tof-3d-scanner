@@ -43,6 +43,7 @@ set(VL53L4CD_DIR ${CMAKE_CURRENT_LIST_DIR}/../lib/vl53l4cd)
 target_sources(ToF_3D_Scanner PRIVATE
                scanner.c
                tof_sensor.c
+               turntable.c
                VGA/vga16_graphics_v3.c
                ${VL53L4CD_DIR}/vl53l4cd.c)
 target_include_directories(ToF_3D_Scanner PRIVATE ${VL53L4CD_DIR})
@@ -62,6 +63,7 @@ target_link_libraries(  ToF_3D_Scanner
                         pico_bootsel_via_double_reset
                         hardware_sync
                         hardware_i2c
+                        hardware_pwm
                         hardware_pio
                         hardware_dma
                         hardware_adc

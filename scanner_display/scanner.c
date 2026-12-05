@@ -12,9 +12,10 @@
  * The point cloud is still a SIMULATED scan: core 1 scans a made-up
  * vase-shaped object and feeds fake ToF readings through the exact same
  * add_scan_point() path the real sensor will use. The real VL53L4CD is read
- * live (tof_sensor.c) and shown on the HUD + streamed over USB serial, but is
- * not plotted yet -- that comes with the motors. To switch to real hardware,
- * replace fake_tof_reading() and the "move motors" step in protothread_scan().
+ * live (tof_sensor.c), drawn as a distance-vs-time plot and streamed over USB
+ * serial, but is not added to the point cloud yet -- that comes with the
+ * motors. To switch to real hardware, replace fake_tof_reading() and the
+ * "move motors" step in protothread_scan().
  *
  * GEOMETRY (top view)
  *
@@ -40,6 +41,10 @@
  *  - GPIO 13 ---> Zoom encoder B      (RC low-passed, read for direction)
  *  - GPIO 4  ---> VL53L4CD SDA (I2C0)  \  Adafruit breakout: VIN -> 3V3(OUT),
  *  - GPIO 5  ---> VL53L4CD SCL (I2C0)  /  GND -> GND, XSHUT/GPIO1 unconnected
+ *  - GPIO 2  ---> Turntable DRV8825 STEP (PWM); RESET/SLEEP high, DIR/MODE external
+ *
+ * TURNTABLE (turntable.c): PWM frequency = step rate; a PWM wrap interrupt
+ * counts steps to track the angle. The carriage (z) motor is fixed for now.
  *
  * ROTARY ENCODERS -- the camera sits on a sphere, always aimed at the object
  *  - yaw:       moves the camera around the turntable axis (stops auto-spin;
@@ -66,6 +71,7 @@
  *  - p <deg>    set view pitch (0 = side view, 90 = top view)
  *  - m          cycle display mode (dots / wireframe / wireframe + dots)
  *  - n          cycle simulated sensor noise (ideal / typical / rough), rescans
+ *  - f <hz>     turntable step rate (10-6000, 0 = stop; starts stopped)
  *
  * POINT STORAGE
  *  Samples live in a [height level][turntable step] grid, so every point
@@ -74,127 +80,97 @@
  *  their cell invalid, which shows up as a gap instead of a bogus edge.
  */
 
-// Include the VGA graphics library
 #include "VGA/vga16_graphics_v3.h"
-// Include standard libraries
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <math.h>
 #include <string.h>
-// Include Pico libraries
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
 #include "pico/sync.h"
 #include "pico/stdio_uart.h"
-// Include hardware libraries
 #include "hardware/sync.h"
 #include "hardware/pio.h"
 #include "hardware/dma.h"
 #include "hardware/clocks.h"
-// Include protothreads
 #include "pt_cornell_rp2040_v1_4.h"
-// Real ToF sensor (live readout only for now)
 #include "tof_sensor.h"
+#include "turntable.h"
 
 #define PI_F      3.14159265f
 #define DEG2RAD   (PI_F / 180.0f)
 #define RAD2DEG   (180.0f / PI_F)
 
-// ==================================================
-// === Scanner geometry / scan resolution
-// ==================================================
+// ---- scan geometry ----
 #define SENSOR_TO_AXIS_MM   150.0f  // ToF sensor face -> turntable center
-#define STEPS_PER_REV       72      // turntable samples per revolution (5 deg)
-#define Z_STEP_MM           4.0f    // carriage step between rings
-#define Z_LEVELS            40      // number of rings (40 * 4 mm = 160 mm tall)
+#define STEPS_PER_REV       72      // 5 deg per step
+#define Z_STEP_MM           4.0f
+#define Z_LEVELS            40
 #define Z_MAX_MM            (Z_LEVELS * Z_STEP_MM)
 #define MAX_POINTS          (STEPS_PER_REV * Z_LEVELS)
 #define SAMPLE_PERIOD_US    2500    // simulated time per sample
 
-// ==================================================
-// === 3D view parameters
-// ==================================================
-#define SCREEN_CX       320         // screen position of the view center
+// ---- 3D view ----
+#define SCREEN_CX       320
 #define SCREEN_CY       255
-#define CAM_DIST_MM     400.0f      // initial camera distance from view center
-#define FOCAL_PX        700.0f      // perspective scale (px at CAM_DIST)
-#define VIEW_CENTER_Z   (Z_MAX_MM * 0.5f)  // look at middle of object
-#define TABLE_RADIUS_MM 90.0f       // drawn turntable outline
-#define SPIN_DEG_PER_FRAME 0.5f     // auto-spin speed (60 fps -> 30 deg/s)
-#define DOT_SIZE        2           // 1 or 2 pixels square
+#define CAM_DIST_MM     400.0f      // initial zoom
+#define FOCAL_PX        700.0f
+#define VIEW_CENTER_Z   (Z_MAX_MM * 0.5f)
+#define TABLE_RADIUS_MM 90.0f
+#define SPIN_DEG_PER_FRAME 0.5f
+#define DOT_SIZE        2
 
-// ==================================================
-// === Point cloud storage
-// ==================================================
+// ---- point cloud ----
 typedef struct {
-  // What the scanner measured, in cylindrical coords about the turntable axis
-  float r ;       // mm from axis
+  float r ;       // mm from turntable axis
   float theta ;   // rad, turntable angle
   float z ;       // mm above turntable
-  // Cached cartesian (object frame) so we don't do trig every frame
-  float x, y ;
-  char  color ;   // color by height
+  float x, y ;    // cached cartesian, so rendering needs no trig
+  char  color ;
   volatile bool valid ;   // false = not scanned yet, or a miss
 } scan_point_t ;
 
-// grid[level][step]: level = carriage height index, step = turntable index
 static scan_point_t grid[Z_LEVELS][STEPS_PER_REV] ;
-// Written by core 1 (scanner), read by core 0 (renderer)
 static volatile int  num_points = 0 ;
 static volatile bool restart_request = false ;
 static volatile bool scan_done = false ;
 static volatile float cur_z = 0.0f ;
 static volatile float cur_angle = 0.0f ;
-static volatile int  last_level = -1 ;   // most recent valid sample
+static volatile int  last_level = -1 ;
 static volatile int  last_step  = -1 ;
 
-// Per-frame projection cache (core 0 only): each point is projected once,
-// then reused by every edge that touches it.
+// projected once per frame, shared by every edge touching the point
 static short scr_x[Z_LEVELS][STEPS_PER_REV] ;
 static short scr_y[Z_LEVELS][STEPS_PER_REV] ;
 static bool  scr_ok[Z_LEVELS][STEPS_PER_REV] ;
 
-// Display modes
 enum { MODE_DOTS, MODE_WIRE, MODE_WIRE_DOTS, N_MODES } ;
 static const char *mode_names[N_MODES] = { "dots", "wireframe", "wire+dots" } ;
 
-// View state (core 0 only)
-static float view_yaw   = 30.0f ;   // degrees
-static float view_pitch = 25.0f ;   // degrees, positive = looking down
-static float cam_dist   = CAM_DIST_MM ;   // sphere radius (zoom), mm
+static float view_yaw   = 30.0f ;   // deg
+static float view_pitch = 25.0f ;   // deg, positive = looking down
+static float cam_dist   = CAM_DIST_MM ;
 static bool  auto_spin  = true ;
 static int   view_mode  = MODE_WIRE ;
-static uint32_t draw_us = 0 ;       // last frame's draw time (for the HUD)
-static uint32_t draw_max_us = 0 ;   // worst draw time over the last second
-static uint32_t overruns = 0 ;      // frames that blew the 60 fps budget
-// Per-stage draw times (us) of the previous frame, for the HUD
+static uint32_t draw_us = 0 ;
+static uint32_t draw_max_us = 0 ;   // worst over the last second
+static uint32_t overruns = 0 ;
 static uint32_t t_clear, t_scene, t_proj, t_wire, t_dots, t_hud ;
 static volatile uint32_t t_wire1 ;  // core 1's half of the wireframe
 
-// Core 0 -> core 1: "draw your half of the wireframe" / "done"
 static semaphore_t sem_wire_start, sem_wire_done ;
 
-// Wireframe edges whose endpoints differ in radius by more than this are not
-// drawn: they're depth discontinuities or outliers, and drawing them both
-// misrepresents the surface and costs long, slow lines.
+// edges jumping more than this are outliers or depth discontinuities
 #define EDGE_BREAK_MM   15.0f
 
-// ==================================================
-// === Rotary encoders (camera on a sphere around the object)
-// ==================================================
-// Each encoder: A triggers an IRQ on its falling edge, B (RC low-passed) is
-// read for direction -- same scheme as the Galton board.
-//   yaw       : camera angle around the turntable axis
-//   elevation : camera height on the sphere (view pitch)
-//   zoom      : sphere radius (camera distance from the object)
-// Flip an encoder's `dir` to -1 if it turns the wrong way.
+// ---- rotary encoders: A falling edge -> IRQ, B (RC low-passed) gives direction ----
 enum { ENC_YAW, ENC_ELEV, ENC_ZOOM, N_ENC } ;
 
 typedef struct {
   uint a_pin, b_pin ;
-  int  dir ;
-  volatile int count ;          // net detents not yet consumed (ISR writes)
+  int  dir ;                    // -1 if the knob runs backwards
+  volatile int count ;          // detents not yet consumed
   uint32_t last_edge_us ;
 } encoder_t ;
 
@@ -204,13 +180,13 @@ static encoder_t encoders[N_ENC] = {
   [ENC_ZOOM] = { .a_pin = 12, .b_pin = 13, .dir = 1 },
 } ;
 
-#define ENC_LOCKOUT_US      500     // ignore A edges closer together than this
-#define YAW_DEG_PER_DETENT  5.0f    // view rotation per click
-#define ELEV_DEG_PER_DETENT 3.0f    // camera elevation per click
-#define ZOOM_PER_DETENT     1.08f   // camera distance x / ÷ per click
-#define PITCH_MIN_DEG      -10.0f   // slightly below the turntable plane
-#define PITCH_MAX_DEG       89.0f   // straight down; 90+ would flip the view
-#define CAM_DIST_MIN_MM    180.0f   // stays outside the object's bounding sphere
+#define ENC_LOCKOUT_US      500
+#define YAW_DEG_PER_DETENT  5.0f
+#define ELEV_DEG_PER_DETENT 3.0f
+#define ZOOM_PER_DETENT     1.08f
+#define PITCH_MIN_DEG      -10.0f
+#define PITCH_MAX_DEG       89.0f   // 90+ would flip the view
+#define CAM_DIST_MIN_MM    180.0f   // stays outside the object
 #define CAM_DIST_MAX_MM   1500.0f
 
 static void encoder_isr(uint gpio, uint32_t events)
@@ -219,7 +195,7 @@ static void encoder_isr(uint gpio, uint32_t events)
     encoder_t *e = &encoders[i] ;
     if (gpio != e->a_pin) continue ;
     uint32_t now = time_us_32() ;
-    if (now - e->last_edge_us < ENC_LOCKOUT_US) return ;   // extra debounce
+    if (now - e->last_edge_us < ENC_LOCKOUT_US) return ;
     e->last_edge_us = now ;
     e->count = e->count + (gpio_get(e->b_pin) ? e->dir : -e->dir) ;
     return ;
@@ -236,7 +212,7 @@ static void encoder_init(void)
     gpio_init(e->b_pin) ;
     gpio_set_dir(e->b_pin, GPIO_IN) ;
     gpio_pull_up(e->b_pin) ;
-    // one shared GPIO callback per core; the first call registers it
+    // one GPIO callback per core: register it once, then just enable pins
     if (i == 0)
       gpio_set_irq_enabled_with_callback(e->a_pin, GPIO_IRQ_EDGE_FALL, true,
                                          &encoder_isr) ;
@@ -245,7 +221,6 @@ static void encoder_init(void)
   }
 }
 
-// Atomically take an encoder's accumulated detents and reset its counter
 static int encoder_take(int which)
 {
   uint32_t irq = save_and_disable_interrupts() ;
@@ -255,7 +230,6 @@ static int encoder_take(int which)
   return n ;
 }
 
-// Height -> color gradient
 static const char height_palette[] = {
   BLUE, LIGHT_BLUE, CYAN, GREEN, YELLOW, ORANGE, RED, MAGENTA
 } ;
@@ -268,15 +242,7 @@ static char color_for_height(float z) {
   return height_palette[i] ;
 }
 
-// ==================================================
-// === Add one raw scanner sample to the point cloud
-// ==================================================
-// level, step : grid indices (carriage level, turntable step)
-// height_mm   : carriage height above turntable
-// angle_rad   : turntable angle
-// tof_mm      : distance reported by the ToF sensor
-// Returns false if the indices are out of range or the reading is a miss
-// (nothing in front of the sensor); a miss leaves the cell invalid.
+// Returns false (cell left invalid) for bad indices or a miss.
 bool add_scan_point(int level, int step,
                     float height_mm, float angle_rad, float tof_mm)
 {
@@ -284,20 +250,17 @@ bool add_scan_point(int level, int step,
     return false ;
   scan_point_t *p = &grid[level][step] ;
   p->valid = false ;
-  // Reading at/after the axis means the beam missed the object
   if (tof_mm <= 0.0f || tof_mm >= SENSOR_TO_AXIS_MM) return false ;
 
   p->r     = SENSOR_TO_AXIS_MM - tof_mm ;
   p->theta = angle_rad ;
   p->z     = height_mm ;
-  // When the turntable spins +theta (CCW from above), the fixed sensor sees
-  // the part of the object at -theta in the object's own frame.
+  // turntable at +theta means the fixed sensor sees the object at -theta
   p->x     =  p->r * cosf(angle_rad) ;
   p->y     = -p->r * sinf(angle_rad) ;
   p->color = color_for_height(height_mm) ;
 
-  // Make sure the point is fully written before core 0 can see it
-  __dmb() ;
+  __dmb() ;   // point fully written before core 0 sees valid
   p->valid = true ;
   num_points = num_points + 1 ;
   last_level = level ;
@@ -305,7 +268,6 @@ bool add_scan_point(int level, int step,
   return true ;
 }
 
-// Forget every sample (core 1, at the start of a scan)
 static void clear_scan(void)
 {
   for (int l = 0; l < Z_LEVELS; l++)
@@ -316,14 +278,10 @@ static void clear_scan(void)
   last_step  = -1 ;
 }
 
-// ==================================================
-// === Fake sensor (replace with real ToF driver)
-// ==================================================
-// Radius of an imaginary vase: bulges near the bottom, pinches, flares at
-// the top, with 4 vertical ridges around it.
+// ---- simulated object + ToF sensor ----
 static float fake_object_radius(float z, float theta)
 {
-  float zn = z / Z_MAX_MM ;                       // 0..1
+  float zn = z / Z_MAX_MM ;
   float r  = 30.0f
            + 18.0f * sinf(zn * 1.6f * PI_F)       // belly
            + 14.0f * zn * zn * zn                 // flared lip
@@ -331,26 +289,15 @@ static float fake_object_radius(float z, float theta)
   return r ;
 }
 
-// ---- Simulated ToF error model ----
-// Real ToF sensors (VL53L0X / VL53L1X class) are imperfect in several ways:
-//  1. Gaussian range noise, growing with distance
-//  2. Worse noise when the surface is tilted away from the beam (grazing
-//     angle -> weak return), and eventually no return at all
-//  3. A wide beam cone: the reading is an average over a patch of surface,
-//     which blurs sharp features like the ridges
-//  4. A fixed offset until the sensor is calibrated
-//  5. Occasional outliers (multipath / stray reflections read long)
-//  6. Dropouts: no valid return, sensor reports "out of range"
-//  7. Integer-millimeter output
 typedef struct {
   const char *name ;
-  float sigma_mm ;       // base noise std dev at normal incidence
+  float sigma_mm ;       // noise std dev at normal incidence
   float sigma_per_mm ;   // extra std dev per mm of range
-  float bias_mm ;        // uncalibrated offset (+ reads long)
-  float fov_half_deg ;   // beam half-angle (0 = ideal thin ray)
-  float p_outlier ;      // chance a reading is a long multipath outlier
+  float bias_mm ;        // uncalibrated offset
+  float fov_half_deg ;   // beam half-angle (0 = thin ray)
+  float p_outlier ;      // chance of a long multipath reading
   float p_dropout ;      // chance of no return at normal incidence
-  bool  quantize ;       // round to whole mm like the sensor's output
+  bool  quantize ;       // whole-mm output like the real sensor
 } tof_profile_t ;
 
 static const tof_profile_t tof_profiles[] = {
@@ -360,16 +307,16 @@ static const tof_profile_t tof_profiles[] = {
   { "rough",    3.0f,  0.03f, 5.0f, 10.0f, 0.03f,  0.01f,  true },
 } ;
 #define N_TOF_PROFILES (sizeof(tof_profiles) / sizeof(tof_profiles[0]))
-static volatile int tof_profile = 1 ;   // start with "typical"
+static volatile int tof_profile = 1 ;
 
 #define TOF_OUT_OF_RANGE 8190.0f        // what VL53 parts report on no return
 
-static float rand_uniform(void)          // [0, 1]
+static float rand_uniform(void)
 {
   return rand() / (float)RAND_MAX ;
 }
 
-static float rand_gauss(void)            // mean 0, std dev 1 (Box-Muller)
+static float rand_gauss(void)            // Box-Muller
 {
   float u1 = (rand() + 1.0f) / ((float)RAND_MAX + 2.0f) ;   // never 0
   float u2 = rand_uniform() ;
@@ -379,14 +326,11 @@ static float rand_gauss(void)            // mean 0, std dev 1 (Box-Muller)
 static float fake_tof_reading(float height_mm, float angle_rad)
 {
   const tof_profile_t *tp = &tof_profiles[tof_profile] ;
-  // object frame angle is -angle (see add_scan_point)
   float th = -angle_rad ;
   float r  = fake_object_radius(height_mm, th) ;
-  float d  = SENSOR_TO_AXIS_MM - r ;            // true range along the beam
+  float d  = SENSOR_TO_AXIS_MM - r ;
 
-  // --- incidence angle from the surface slope (numerical derivatives) ---
-  // The beam points straight at the axis, so cos(incidence) depends on how
-  // fast r changes around the ring and up the side.
+  // cos(incidence) from the surface slope (numerical derivatives)
   float dr_dth = (fake_object_radius(height_mm, th + 0.01f)
                 - fake_object_radius(height_mm, th - 0.01f)) / 0.02f ;
   float dr_dz  = (fake_object_radius(height_mm + 0.5f, th)
@@ -394,19 +338,18 @@ static float fake_tof_reading(float height_mm, float angle_rad)
   float t1 = dr_dth / r ;
   float cos_inc = 1.0f / sqrtf(1.0f + t1 * t1 + dr_dz * dr_dz) ;
 
-  // --- dropouts: more likely at grazing angles ---
   float p_drop = tp->p_dropout ;
   if (tp->p_dropout > 0.0f && cos_inc < 0.5f) p_drop += (0.5f - cos_inc) ;
   if (rand_uniform() < p_drop) return TOF_OUT_OF_RANGE ;
 
-  // --- beam cone: weighted average over a 3x3 fan of rays ---
+  // wide beam: weighted average over a 3x3 fan of rays
   if (tp->fov_half_deg > 0.0f) {
-    float spread = tanf(tp->fov_half_deg * DEG2RAD) * d ;   // footprint radius, mm
+    float spread = tanf(tp->fov_half_deg * DEG2RAD) * d ;
     float sum = 0.0f, wsum = 0.0f ;
-    for (int i = -1; i <= 1; i++) {        // horizontal (around the ring)
-      for (int j = -1; j <= 1; j++) {      // vertical
+    for (int i = -1; i <= 1; i++) {
+      for (int j = -1; j <= 1; j++) {
         float z_ray = height_mm + j * spread ;
-        if (z_ray < 0.0f || z_ray > Z_MAX_MM) continue ;   // ray misses object
+        if (z_ray < 0.0f || z_ray > Z_MAX_MM) continue ;
         float th_ray = th + (i * spread) / r ;
         float w = (i == 0 ? 2.0f : 1.0f) * (j == 0 ? 2.0f : 1.0f) ;
         sum  += w * (SENSOR_TO_AXIS_MM - fake_object_radius(z_ray, th_ray)) ;
@@ -416,12 +359,10 @@ static float fake_tof_reading(float height_mm, float angle_rad)
     if (wsum > 0.0f) d = sum / wsum ;
   }
 
-  // --- outliers: multipath makes the reading long ---
   if (rand_uniform() < tp->p_outlier) {
     d += 20.0f + 150.0f * rand_uniform() ;
   }
   else {
-    // --- gaussian noise, worse with range and grazing angle ---
     float c = cos_inc < 0.2f ? 0.2f : cos_inc ;
     float sigma = (tp->sigma_mm + tp->sigma_per_mm * d) / c ;
     d += sigma * rand_gauss() ;
@@ -433,9 +374,7 @@ static float fake_tof_reading(float height_mm, float angle_rad)
   return d ;
 }
 
-// ==================================================
-// === 3D -> 2D projection
-// ==================================================
+// ---- projection ----
 static float cos_yaw, sin_yaw, cos_pitch, sin_pitch ;
 
 static void update_view(void)
@@ -446,15 +385,11 @@ static void update_view(void)
   sin_pitch = sinf(view_pitch * DEG2RAD) ;
 }
 
-// Projects an object-frame point (mm) to screen pixels.
-// Returns false if the point is behind / too close to the camera.
 static bool project(float x, float y, float z, short *sx, short *sy)
 {
-  // rotate about vertical axis (view yaw)
   float xr = x * cos_yaw - y * sin_yaw ;
   float yr = x * sin_yaw + y * cos_yaw ;     // + = away from camera
   float zc = z - VIEW_CENTER_Z ;
-  // tilt camera down by pitch
   float depth = yr * cos_pitch - zc * sin_pitch ;
   float up    = zc * cos_pitch + yr * sin_pitch ;
   float denom = cam_dist + depth ;
@@ -465,48 +400,34 @@ static bool project(float x, float y, float z, short *sx, short *sy)
   return true ;
 }
 
-// ---- Fast line drawing ----
-// The library's drawLine() calls drawPixel() per pixel, which re-checks the
-// screen bounds and recomputes the address every time. Here we check once:
-// if both endpoints are on screen, every pixel between them is too, so we
-// can write nibbles straight into the frame buffer.
-//
-// current_draw_buffer lives in the VGA library and is rewritten by DMA at
-// every buffer swap, so read it fresh (volatile) once per frame.
+// ---- fast line drawing straight into the frame buffer ----
 extern char * current_draw_buffer ;
 static unsigned char *frame_buf ;
 
 static inline void begin_frame_drawing(void)
 {
+  // DMA rewrites current_draw_buffer at every buffer swap
   frame_buf = (unsigned char *)(*(char * volatile *)&current_draw_buffer) ;
 }
 
-// Clip a line to the rectangle [0,639] x [ymin,ymax] (Liang-Barsky).
-// Returns false if no part of it is inside. Lines that are partly off
-// screen get shortened to the visible piece, so zooming in never walks
-// invisible pixels, and each core can be limited to its own band of rows.
+// Liang-Barsky clip to [0,639] x [ymin,ymax]
 static bool clip_line(int *x0, int *y0, int *x1, int *y1, int ymin, int ymax)
 {
   const int xmin = 0, xmax = 639 ;
-  // trivial accept
   if (*x0 >= xmin && *x0 <= xmax && *x1 >= xmin && *x1 <= xmax &&
       *y0 >= ymin && *y0 <= ymax && *y1 >= ymin && *y1 <= ymax) return true ;
-  // trivial reject: both ends beyond the same edge
   if ((*x0 < xmin && *x1 < xmin) || (*x0 > xmax && *x1 > xmax) ||
       (*y0 < ymin && *y1 < ymin) || (*y0 > ymax && *y1 > ymax)) return false ;
 
   float dx = (float)(*x1 - *x0), dy = (float)(*y1 - *y0) ;
   float p[4] = { -dx, dx, -dy, dy } ;
-  // Clip against the pixel *edges* (+/- 0.5): a shallow line crossing the
-  // seam between two bands has a stretch whose true y lies between rows
-  // ymax and ymax+1; this way each band takes the half that rounds into it
-  // instead of neither band drawing it.
+  // clip to pixel edges (+/-0.5) so a line crossing the band seam isn't dropped by both bands
   float q[4] = { *x0 - (xmin - 0.5f), (xmax + 0.5f) - *x0,
                  *y0 - (ymin - 0.5f), (ymax + 0.5f) - *y0 } ;
   float t0 = 0.0f, t1 = 1.0f ;
   for (int i = 0; i < 4; i++) {
     if (p[i] == 0.0f) {
-      if (q[i] < 0.0f) return false ;          // parallel and outside
+      if (q[i] < 0.0f) return false ;
     }
     else {
       float t = q[i] / p[i] ;
@@ -516,20 +437,16 @@ static bool clip_line(int *x0, int *y0, int *x1, int *y1, int ymin, int ymax)
   }
   int nx0 = (int)lroundf(*x0 + t0 * dx), ny0 = (int)lroundf(*y0 + t0 * dy) ;
   int nx1 = (int)lroundf(*x0 + t1 * dx), ny1 = (int)lroundf(*y0 + t1 * dy) ;
-  // rounding can land half a pixel outside; pull it back in
   #define CLAMPI(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (hi) : (v)))
   *x0 = CLAMPI(nx0, xmin, xmax) ; *y0 = CLAMPI(ny0, ymin, ymax) ;
   *x1 = CLAMPI(nx1, xmin, xmax) ; *y1 = CLAMPI(ny1, ymin, ymax) ;
   return true ;
 }
 
-// Draw the part of a line inside rows [ymin, ymax]
 static void fast_line_band(int x0, int y0, int x1, int y1, char color,
                            int ymin, int ymax)
 {
   if (!clip_line(&x0, &y0, &x1, &y1, ymin, ymax)) return ;
-  // Both endpoints are now inside the band, so every pixel between them is
-  // too: no per-pixel bounds checks needed.
   // 2 pixels per byte: even x in the low nibble, odd x in the high nibble
   const unsigned char lo = color & 0x0F ;
   const unsigned char hi = (unsigned char)(color << 4) ;
@@ -547,7 +464,6 @@ static void fast_line_band(int x0, int y0, int x1, int y1, char color,
   }
 }
 
-// Whole-screen version
 static inline void fast_line(int x0, int y0, int x1, int y1, char color)
 {
   fast_line_band(x0, y0, x1, y1, color, 0, 479) ;
@@ -569,7 +485,7 @@ static void draw_dot(short x, short y, char color)
       drawPixel(x + dx, y + dy, color) ;
 }
 
-// Turntable outline, 0-degree reference, and rotation axis
+// turntable outline, 0-degree reference, rotation axis
 static void draw_scene(void)
 {
   #define TABLE_SEGS 48
@@ -580,23 +496,15 @@ static void draw_scene(void)
                 TABLE_RADIUS_MM * cosf(a1), TABLE_RADIUS_MM * sinf(a1), 0.0f,
                 DARK_GREEN) ;
   }
-  // theta = 0 reference (+x axis)
   draw_line3d(0, 0, 0, TABLE_RADIUS_MM, 0, 0, RED) ;
-  // rotation axis
   draw_line3d(0, 0, 0, 0, 0, Z_MAX_MM, MED_GREEN) ;
 }
 
-// Points that project further off-screen than this are skipped, so
-// drawLine's 16-bit math can't overflow when the camera gets close.
-#define SCREEN_GUARD 2000
+#define SCREEN_GUARD 2000   // keeps projected coords well inside a short
 
-// Row where the screen is split between the cores for wireframe drawing:
-// core 0 draws rows [0, split_y), core 1 draws [split_y, 479]. Rows never
-// share a byte, so the two cores can't clobber each other's pixels.
+// core 0 draws wireframe rows above split_y, core 1 the rest; rows never share a byte
 static int split_y = 240 ;
 
-// Pass 1 (core 0): project every valid point once. Also picks split_y as the
-// average screen row of the points, so each core gets about half the mesh.
 static void project_points(void)
 {
   int sum_y = 0, n = 0 ;
@@ -613,13 +521,11 @@ static void project_points(void)
       if (ok) { sum_y += sy ; n++ ; }
     }
   }
-  int y = n ? sum_y / n : 240 ;
+  int y = n ? sum_y / n : 240 ;   // mean row balances the two cores
   split_y = y < 1 ? 1 : (y > 479 ? 479 : y) ;
 }
 
-// Pass 2 (both cores): wireframe edges inside rows [ymin, ymax]. Each point
-// owns two edges: to the next angle on its ring (wrapping 359 deg -> 0) and
-// to the same angle one level up.
+// each point draws its edge to the next angle (wrapping) and to the level above
 static void draw_wire_band(int ymin, int ymax)
 {
   for (int l = 0; l < Z_LEVELS; l++) {
@@ -645,12 +551,10 @@ static bool wire_mode(void)
   return view_mode == MODE_WIRE || view_mode == MODE_WIRE_DOTS ;
 }
 
-// Pass 3 (core 0, after both cores finish the wireframe): dots and marker
 static void draw_dots_and_marker(void)
 {
   uint32_t mark = time_us_32() ;
 
-  // dots on top
   if (view_mode == MODE_DOTS || view_mode == MODE_WIRE_DOTS) {
     for (int l = 0; l < Z_LEVELS; l++)
       for (int s = 0; s < STEPS_PER_REV; s++)
@@ -661,22 +565,15 @@ static void draw_dots_and_marker(void)
 
   t_dots = time_us_32() - mark ;
 
-  // highlight the most recent sample while scanning
   int ll = last_level, ls = last_step ;
   if (!scan_done && ll >= 0 && ls >= 0 && scr_ok[ll][ls])
     drawCircle(scr_x[ll][ls], scr_y[ll][ls], 5, WHITE) ;
 }
 
-// ==================================================
-// === ToF distance-vs-time plot (2D overlay, lower left)
-// ==================================================
-// Same idea as the PID helicopter's IMU plots: one pixel column per sample
-// from a ring buffer, oldest on the left, newest on the right. Valid
-// readings are joined with a green line; readings the sensor flags invalid
-// are red dots (clamped to the top if they're beyond the axis).
-#define TOFPLOT_LEFT    48                    // x of the first sample column
+// ---- ToF distance-vs-time plot (lower left) ----
+#define TOFPLOT_LEFT    48
 #define TOFPLOT_BOTTOM  446                   // y of 0 mm
-#define TOFPLOT_HEIGHT  100                   // px for TOFPLOT_MAX_MM
+#define TOFPLOT_HEIGHT  100
 #define TOFPLOT_MAX_MM  400                   // ~1/3 of the sensor's 1300 mm range
 #define TOFPLOT_TOP     (TOFPLOT_BOTTOM - TOFPLOT_HEIGHT)
 
@@ -689,11 +586,9 @@ static int tofplot_y(uint16_t mm)
 static void draw_tof_plot(void)
 {
   static char buf[48] ;
-  // black backing box so the plot reads over the wireframe
   fillRect(TOFPLOT_LEFT - 44, TOFPLOT_TOP - 14,
            TOF_HIST_LEN + 52, TOFPLOT_HEIGHT + 30, BLACK) ;
 
-  // axes, ticks and labels
   drawVLine(TOFPLOT_LEFT - 2, TOFPLOT_TOP, TOFPLOT_HEIGHT + 1, CYAN) ;
   drawHLine(TOFPLOT_LEFT - 2, TOFPLOT_BOTTOM + 1, TOF_HIST_LEN + 2, CYAN) ;
   for (int i = 0; i <= 4; i++) {
@@ -703,7 +598,7 @@ static void draw_tof_plot(void)
     snprintf(buf, sizeof(buf), "%4d", mm) ;
     drawTextGLCD(TOFPLOT_LEFT - 34, y - 3, buf, CYAN, BLACK) ;
   }
-  // time span of the window: one sample per timing budget
+  // one sample per timing budget
   float span_s = TOF_HIST_LEN * (tof_live.budget_ms ? tof_live.budget_ms : 50) / 1000.0f ;
   snprintf(buf, sizeof(buf), "-%.0f s", span_s) ;
   drawTextGLCD(TOFPLOT_LEFT - 2, TOFPLOT_BOTTOM + 4, buf, CYAN, BLACK) ;
@@ -718,7 +613,6 @@ static void draw_tof_plot(void)
     drawTextGLCD(TOFPLOT_LEFT, TOFPLOT_TOP - 12, buf, WHITE, BLACK) ;
   }
 
-  // data, oldest -> newest
   int k = tof_hist_head ;              // oldest slot
   bool prev_ok = false ;
   int  prev_x = 0, prev_y = 0 ;
@@ -753,12 +647,10 @@ static void draw_hud(void)
            view_yaw, view_pitch, (int)cam_dist, auto_spin ? "(spinning)" : "",
            mode_names[view_mode]) ;
   drawTextGLCD(10, 30, buf, WHITE, BLACK) ;
-  // last frame's draw time vs. the 60 fps budget
   snprintf(buf, sizeof(buf), "draw %5lu us  (max %5lu / 16667)  overruns %lu",
            (unsigned long)draw_us, (unsigned long)draw_max_us,
            (unsigned long)overruns) ;
   drawTextGLCD(10, 42, buf, draw_max_us > 16667 ? RED : WHITE, BLACK) ;
-  // per-stage breakdown (hud is the previous frame's, since it's drawn last)
   snprintf(buf, sizeof(buf),
            "clear %4lu scene %4lu proj %4lu wire %5lu (c1 %5lu) dots %4lu hud %4lu",
            (unsigned long)t_clear, (unsigned long)t_scene,
@@ -766,11 +658,18 @@ static void draw_hud(void)
            (unsigned long)t_wire1, (unsigned long)t_dots,
            (unsigned long)t_hud) ;
   drawTextGLCD(10, 54, buf, WHITE, BLACK) ;
-  // live distance-vs-time plot of the real ToF sensor
+  float tt_hz = turntable_rate_hz() ;
+  if (tt_hz > 0.0f)
+    snprintf(buf, sizeof(buf), "turntable %6.1f Hz  %5.1f rpm  angle %5.1f deg  steps %lu",
+             tt_hz, turntable_rpm(), turntable_angle_deg(),
+             (unsigned long)turntable_steps()) ;
+  else
+    snprintf(buf, sizeof(buf), "turntable stopped  angle %5.1f deg  steps %lu  (f <hz> to run)",
+             turntable_angle_deg(), (unsigned long)turntable_steps()) ;
+  drawTextGLCD(10, 66, buf, tt_hz > 0.0f ? GREEN : WHITE, BLACK) ;
   draw_tof_plot() ;
-  drawTextGLCD(10, 466, "knobs: yaw/elev/zoom   serial: s=spin r=rescan m=mode n=noise",
+  drawTextGLCD(10, 466, "knobs: yaw/elev/zoom   serial: s=spin r=rescan m=mode n=noise f=turntable",
                MED_GREEN, BLACK) ;
-  // height color legend
   for (int i = 0; i < (int)N_PALETTE; i++) {
     fillRect(612, 440 - i * 16, 14, 14, height_palette[i]) ;
   }
@@ -779,18 +678,14 @@ static void draw_hud(void)
   drawTextGLCD(588, 316, buf, WHITE, BLACK) ;
 }
 
-// ==================================================
-// === Render thread (core 0)
-// ==================================================
+// ---- render thread (core 0) ----
 static PT_THREAD (protothread_render(struct pt *pt))
 {
   PT_BEGIN(pt);
   static uint32_t t_start ;
   while (1) {
-    // Wait until the VGA driver has swapped buffers
     PT_YIELD_UNTIL(pt, draw_start_signal()) ;
     t_start = time_us_32() ;
-    // --- camera controls ---
     int clicks = encoder_take(ENC_ELEV) ;
     if (clicks != 0) {
       view_pitch += clicks * ELEV_DEG_PER_DETENT ;
@@ -799,15 +694,13 @@ static PT_THREAD (protothread_render(struct pt *pt))
     }
     clicks = encoder_take(ENC_ZOOM) ;
     if (clicks != 0) {
-      // multiplicative so each click feels the same near and far;
-      // clockwise (positive) moves the camera in
-      cam_dist *= powf(ZOOM_PER_DETENT, (float)-clicks) ;
+      cam_dist *= powf(ZOOM_PER_DETENT, (float)-clicks) ;   // clockwise zooms in
       if (cam_dist < CAM_DIST_MIN_MM) cam_dist = CAM_DIST_MIN_MM ;
       if (cam_dist > CAM_DIST_MAX_MM) cam_dist = CAM_DIST_MAX_MM ;
     }
     clicks = encoder_take(ENC_YAW) ;
     if (clicks != 0) {
-      auto_spin = false ;               // knob takes over
+      auto_spin = false ;
       view_yaw += clicks * YAW_DEG_PER_DETENT ;
     }
     else if (auto_spin) {
@@ -829,12 +722,11 @@ static PT_THREAD (protothread_render(struct pt *pt))
     project_points() ;
     t_proj = time_us_32() - mark ;
 
-    // wireframe: core 1 draws the rows below split_y while we draw above it
     mark = time_us_32() ;
     if (wire_mode()) {
       PT_SEM_SDK_SIGNAL(pt, &sem_wire_start) ;
       draw_wire_band(0, split_y - 1) ;
-      PT_SEM_SDK_WAIT(pt, &sem_wire_done) ;   // both halves finished
+      PT_SEM_SDK_WAIT(pt, &sem_wire_done) ;
     }
     t_wire = time_us_32() - mark ;
 
@@ -842,9 +734,8 @@ static PT_THREAD (protothread_render(struct pt *pt))
     mark = time_us_32() ;
     draw_hud() ;
     t_hud = time_us_32() - mark ;
-    draw_us = time_us_32() - t_start ;   // shown on the next frame
+    draw_us = time_us_32() - t_start ;
 
-    // worst case over ~1 s (60 frames)
     static uint32_t window_max = 0 ;
     static int window_frames = 0 ;
     if (draw_us > window_max) window_max = draw_us ;
@@ -854,18 +745,13 @@ static PT_THREAD (protothread_render(struct pt *pt))
       window_frames = 0 ;
     }
 
-    // If the buffers already swapped while we were drawing, we overran.
-    // Consuming the stale flag makes us wait for the *next* swap, so the
-    // following frame starts at the top of a fresh buffer instead of
-    // drawing into the one being displayed.
+    // swap already happened mid-draw: eat the stale flag so the next frame starts on a fresh buffer
     if (draw_start_signal()) overruns++ ;
   }
   PT_END(pt);
 }
 
-// ==================================================
-// === Serial command thread (core 0)
-// ==================================================
+// ---- serial command thread (core 0, UART0) ----
 static PT_THREAD (protothread_serial(struct pt *pt))
 {
   PT_BEGIN(pt);
@@ -875,7 +761,7 @@ static PT_THREAD (protothread_serial(struct pt *pt))
   sprintf(pt_serial_out_buffer, "ToF 3D Scanner -- VGA point cloud\n\r");
   serial_write ;
   while (1) {
-    sprintf(pt_serial_out_buffer, "cmd (s | r | m | n | y <deg> | p <deg>): ");
+    sprintf(pt_serial_out_buffer, "cmd (s | r | m | n | y <deg> | p <deg> | f <hz>): ");
     serial_write ;
     serial_read ;
     cmd = 0 ;
@@ -884,7 +770,7 @@ static PT_THREAD (protothread_serial(struct pt *pt))
       case 's': auto_spin = !auto_spin ; break ;
       case 'r': restart_request = true ; break ;
       case 'm': view_mode = (view_mode + 1) % N_MODES ; break ;
-      case 'n':   // new noise profile takes effect on a fresh scan
+      case 'n':
         tof_profile = (tof_profile + 1) % N_TOF_PROFILES ;
         restart_request = true ;
         break ;
@@ -898,6 +784,18 @@ static PT_THREAD (protothread_serial(struct pt *pt))
           view_pitch = val ;
         }
         break ;
+      case 'f':
+        if (n == 2 && (val == 0.0f ||
+                       (val >= TT_MIN_STEP_HZ && val <= TT_MAX_STEP_HZ))) {
+          sprintf(pt_serial_out_buffer, "STEP output: %.3f Hz\n\r",
+                  turntable_set_rate((uint32_t)val)) ;
+        }
+        else {
+          sprintf(pt_serial_out_buffer, "f <hz>: %u-%u, or 0 to stop\n\r",
+                  TT_MIN_STEP_HZ, TT_MAX_STEP_HZ) ;
+        }
+        serial_write ;
+        break ;
       default:
         sprintf(pt_serial_out_buffer, "unknown command\n\r");
         serial_write ;
@@ -906,11 +804,7 @@ static PT_THREAD (protothread_serial(struct pt *pt))
   PT_END(pt);
 }
 
-// ==================================================
-// === Scan thread (core 1)
-// ==================================================
-// Sweeps the turntable through a full revolution, steps the carriage up,
-// repeats. Each sample goes through add_scan_point().
+// ---- scan thread (core 1) ----
 static PT_THREAD (protothread_scan(struct pt *pt))
 {
   PT_BEGIN(pt);
@@ -925,9 +819,7 @@ static PT_THREAD (protothread_scan(struct pt *pt))
         float z     = level * Z_STEP_MM ;
         float angle = step * (2.0f * PI_F / STEPS_PER_REV) ;
 
-        // --- REAL HARDWARE GOES HERE ---
-        // move turntable stepper to `angle`, carriage stepper to `z`,
-        // wait for them to settle, then take a ToF reading.
+        // REAL HARDWARE GOES HERE: move steppers to angle / z, settle, read ToF
         float tof = fake_tof_reading(z, angle) ;
 
         add_scan_point(level, step, z, angle, tof) ;
@@ -945,14 +837,7 @@ static PT_THREAD (protothread_scan(struct pt *pt))
   PT_END(pt);
 }
 
-// ========================================
-// === core 1 main -- started in main below
-// ========================================
-// ==================================================
-// === Wireframe helper thread (core 1)
-// ==================================================
-// Core 1 is idle most of the time between scan samples, so it draws the
-// bottom part of the wireframe (rows split_y..479) each frame.
+// ---- wireframe helper (core 1): draws rows split_y..479 ----
 static PT_THREAD (protothread_wire_helper(struct pt *pt))
 {
   PT_BEGIN(pt);
@@ -967,12 +852,7 @@ static PT_THREAD (protothread_wire_helper(struct pt *pt))
   PT_END(pt);
 }
 
-// ==================================================
-// === ToF sensor thread (core 1)
-// ==================================================
-// Polls the VL53L4CD for new readings; tof_service() never waits for a
-// measurement. A read costs ~0.5 ms of I2C traffic every timing budget
-// (50 ms default), which can briefly delay the wireframe helper.
+// ---- ToF sensor thread (core 1) ----
 static PT_THREAD (protothread_tof(struct pt *pt))
 {
   PT_BEGIN(pt);
@@ -991,39 +871,25 @@ void core1_main()
   pt_schedule_start ;
 }
 
-// ========================================
-// === main
-// ========================================
 int main()
 {
   set_sys_clock_khz(150000, true) ;
   stdio_init_all() ;
-  // Keep UART0 for the display command console (protothreads talks to the
-  // UART directly) and send printf/getchar to USB only, so the ToF stream
-  // doesn't flood the command prompt.
+  // UART0 stays the protothreads console; printf/getchar go to USB only
   stdio_set_driver_enabled(&stdio_uart, false) ;
 
-  // initialize VGA
   initVGA() ;
-
-  // bring up the ToF sensor before the schedulers start (init blocks ~20 ms)
-  tof_init() ;
-
-  // rotary encoder IRQ is registered on core 0 (same core as the renderer)
+  tof_init() ;   // blocks ~20 ms, so before the schedulers start
   encoder_init() ;
+  turntable_init() ;   // PWM wrap IRQ lands on core 0
 
-  // core 0 <-> core 1 wireframe hand-off
   sem_init(&sem_wire_start, 0, 1) ;
   sem_init(&sem_wire_done, 0, 1) ;
 
-  // start core 1
   multicore_reset_core1() ;
   multicore_launch_core1(&core1_main) ;
 
-  // add threads
   pt_add_thread(protothread_serial) ;
   pt_add_thread(protothread_render) ;
-
-  // start scheduler
   pt_schedule_start ;
 }

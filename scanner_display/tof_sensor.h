@@ -28,26 +28,24 @@
 #define TOF_I2C_SCL_PIN  5
 
 typedef struct {
-  bool     present ;        // sensor detected and ranging
-  uint32_t count ;          // readings so far (changes when a new one lands)
+  bool     present ;
+  uint32_t count ;
   uint16_t distance_mm ;
   uint8_t  range_status ;   // 0 = valid
   uint16_t sigma_mm ;       // sensor's own std-dev estimate
-  uint16_t signal_kcps ;    // laser return strength
-  uint16_t ambient_kcps ;   // background light
-  float    rate_hz ;        // measured reading rate
-  uint32_t budget_ms ;      // current timing budget
+  uint16_t signal_kcps ;
+  uint16_t ambient_kcps ;
+  float    rate_hz ;
+  uint32_t budget_ms ;
 } tof_live_t ;
 
 extern volatile tof_live_t tof_live ;
 
-// History of recent readings for the distance-vs-time plot (ring buffer,
-// one entry per reading; tof_hist_head is the next slot to be written,
-// i.e. the oldest entry once the buffer has wrapped)
+// ring buffer for the plot; tof_hist_head is the oldest slot (next to be written)
 #define TOF_HIST_LEN  240
-#define TOF_HIST_EMPTY  0     // no reading in this slot yet
-#define TOF_HIST_VALID  1     // range_status == 0
-#define TOF_HIST_BAD    2     // reading flagged invalid by the sensor
+#define TOF_HIST_EMPTY  0
+#define TOF_HIST_VALID  1
+#define TOF_HIST_BAD    2
 extern volatile uint16_t tof_hist_mm[TOF_HIST_LEN] ;
 extern volatile uint8_t  tof_hist_flag[TOF_HIST_LEN] ;
 extern volatile int      tof_hist_head ;
