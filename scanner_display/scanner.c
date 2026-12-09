@@ -12,11 +12,12 @@
  * LIVE scan: the turntable spins (f <hz>) and every VL53L4CD reading is
  * tagged with the turntable angle and stored in that angle's slot of the ring
  * at the carriage's current level (only while the carriage is stopped).
- * A scan runs automatically at power-up/reset ("g" restarts it): clear, go to
+ * "g" runs a scan (nothing moves vertically at power-up): clear, go to
  * z = 0, one revolution per level, step up Z_STEP_MM (5 mm), repeat up to the
- * scan top (SCAN_TOP_MM_DEFAULT, "t <mm>", max Z_MAX_MM = 200 mm), then return
+ * scan top (SCAN_TOP_MM_DEFAULT, "t <mm>", max Z_MAX_MM = 300 mm), then return
  * to z = 0 and hold the result.
  * The sensor also streams over USB serial.
+ * Points are colored by radius from the turntable axis (blue = axis, magenta = TABLE_RADIUS_MM).
  *
  * GEOMETRY (top view)
  *
@@ -54,8 +55,11 @@
  *  - GPIO 6  ---> Carriage DRV8825 STEP
  *  - GPIO 7  ---> Carriage DRV8825 DIR;  RESET/SLEEP high, MODE external
  *
- * TURNTABLE (turntable.c): PWM frequency = step rate; a PWM wrap interrupt
- * counts steps to track the angle.
+ * TURNTABLE (turntable.c): PWM frequency = step rate; the step count and angle
+ * are computed from the exact PWM period and elapsed time, so none are missed.
+ * It keeps spinning through carriage moves (no start/stop step loss); each
+ * level waits >= 1 revolution after settling, until every 5 deg slot has a
+ * reading or MAX_REVS_PER_LEVEL is reached.
  * CARRIAGE (carriage.c): timer-driven STEP pulses, counted, so moves are exact.
  * No limit switch: z = 0 is the power-up position (or set with "o"), so the
  * carriage must be at the bottom before power-up or reset.
@@ -80,18 +84,22 @@
  *
  * DISPLAY COMMANDS (UART0)
  *  - s          toggle auto-spin of the view
- *  - r          clear the point cloud and go back to live filing (a finished scan is held)
+ *  - r          clear the point cloud
  *  - y <deg>    set view yaw   (also stops auto-spin)
  *  - p <deg>    set view pitch (0 = side view, 90 = top view)
  *  - m          cycle display mode (dots / wireframe / wireframe + dots)
- *  - f <hz>     turntable step rate (10-6000, 0 = stop; starts at TURNTABLE_START_HZ)
+ *  - f <hz>     turntable step rate during scans (10-6000, default TURNTABLE_SCAN_HZ);
+ *               the table only turns while a scan runs
+ *  - q <mm>     skip readings with sigma >= mm (default SIGMA_CUTOFF_MM = 2; 0 = off)
  *  - a <mm>     sensor face -> turntable axis distance (clears the ring)
  *  - c <steps>  trim STEP pulses per turntable revolution (default TT_STEPS_PER_TABLE_REV)
- *  - g          start a scan (needs the turntable running)
+ *  - g          start a scan
  *  - x          abort the scan and return the carriage to z = 0
  *  - u <mm>     jog the carriage (negative = down), no limits
  *  - o          call the current carriage position z = 0
  *  - z <s/mm>   carriage steps per mm
+ *  - v <mm/s>   carriage speed (default CAR_SPEED_MM_S)
+ *  - h          print the command list (also printed at reset)
  *  - t <mm>     top of the scan (0..Z_MAX_MM); lowering it mid-scan stops the climb
  *  - l <n>      levels per scan (1..Z_LEVELS), same thing in levels
  *
@@ -127,22 +135,24 @@
 
 // ---- scan geometry ----
 #define SENSOR_TO_AXIS_MM   235.0f  // default; change at run time with "a <mm>"
-#define TURNTABLE_START_HZ  100u    // step rate at power-up; "f 0" stops
+#define TURNTABLE_SCAN_HZ   100u    // step rate during a scan; "f <hz>" at run time
 #define STEPS_PER_REV       72      // 5 deg per slot
 #define Z_STEP_MM           5.0f
-#define Z_LEVELS            41               // z = 0, 5, ... 200 mm
+#define Z_LEVELS            61               // z = 0, 5, ... 300 mm
 #define Z_MAX_MM            ((Z_LEVELS - 1) * Z_STEP_MM)
 #define SCAN_TOP_MM_DEFAULT 50.0f            // limited by wire length for now; "t <mm>" at run time
 #define SCAN_LEVELS_DEFAULT ((int)(SCAN_TOP_MM_DEFAULT / Z_STEP_MM) + 1)
 #define SETTLE_US           200000           // after each carriage move
+#define MAX_REVS_PER_LEVEL  3.0f             // stop waiting for missing slots after this
 #define TOF_MISS            8190.0f          // forces add_scan_point to drop the cell
+#define SIGMA_CUTOFF_MM     2                // skip readings with sigma >= this; "q <mm>", 0 = off
 
 // ---- 3D view ----
 #define SCREEN_CX       320
 #define SCREEN_CY       255
 #define CAM_DIST_MM     400.0f      // initial zoom
 #define FOCAL_PX        700.0f
-#define VIEW_CENTER_Z   (Z_MAX_MM * 0.5f)
+#define VIEW_CENTER_Z   100.0f
 #define TABLE_RADIUS_MM 90.0f
 #define SPIN_DEG_PER_FRAME 0.5f
 #define DOT_SIZE        2
@@ -153,6 +163,7 @@ typedef struct {
   float theta ;   // rad, turntable angle
   float z ;       // mm above turntable
   float x, y ;    // cached cartesian, so rendering needs no trig
+  uint16_t sigma ; // sensor's std-dev estimate, mm
   char  color ;
   volatile bool valid ;   // false = not scanned yet, or a miss
 } scan_point_t ;
@@ -163,6 +174,8 @@ static volatile int   last_level = -1 ;
 static volatile int   last_step  = -1 ;
 static volatile float sensor_to_axis_mm = SENSOR_TO_AXIS_MM ;
 static volatile bool  clear_request = false ;    // set on core 0, handled on core 1
+static volatile int   sigma_cutoff_mm = SIGMA_CUTOFF_MM ;
+static volatile uint32_t scan_hz = TURNTABLE_SCAN_HZ ;
 
 enum { SCAN_IDLE, SCAN_RUN, SCAN_ABORT, SCAN_RETURN } ;
 static const char *scan_state_names[] = { "idle", "scanning", "aborting", "returning" } ;
@@ -172,6 +185,9 @@ static volatile int   scan_levels = SCAN_LEVELS_DEFAULT ;
 static volatile int   scan_level = 0 ;
 static volatile float scan_rev_frac = 0.0f ;     // progress through this level's revolution
 static volatile bool  scan_hold = false ;        // finished scan is frozen until r or g
+static volatile bool  level_seen[STEPS_PER_REV] ; // slot got a reading (valid or miss) this level
+static volatile int   level_seen_count = 0 ;
+static volatile int   level_tracked = -1 ;
 
 // projected once per frame, shared by every edge touching the point
 static short scr_x[Z_LEVELS][STEPS_PER_REV] ;
@@ -263,21 +279,21 @@ static int encoder_take(int which)
   return n ;
 }
 
-static const char height_palette[] = {
+static const char radius_palette[] = {
   BLUE, LIGHT_BLUE, CYAN, GREEN, YELLOW, ORANGE, RED, MAGENTA
 } ;
-#define N_PALETTE (sizeof(height_palette) / sizeof(height_palette[0]))
+#define N_PALETTE (sizeof(radius_palette) / sizeof(radius_palette[0]))
 
-static char color_for_height(float z) {
-  int i = (int)(z / Z_MAX_MM * N_PALETTE) ;
+static char color_for_radius(float r_mm) {
+  int i = (int)(r_mm / TABLE_RADIUS_MM * N_PALETTE) ;
   if (i < 0) i = 0 ;
   if (i >= (int)N_PALETTE) i = N_PALETTE - 1 ;
-  return height_palette[i] ;
+  return radius_palette[i] ;
 }
 
 // Returns false (cell left invalid) for bad indices or a miss.
 bool add_scan_point(int level, int step,
-                    float height_mm, float angle_rad, float tof_mm)
+                    float height_mm, float angle_rad, float tof_mm, uint16_t sigma_mm)
 {
   if (level < 0 || level >= Z_LEVELS || step < 0 || step >= STEPS_PER_REV)
     return false ;
@@ -295,7 +311,8 @@ bool add_scan_point(int level, int step,
   // turntable at +theta means the fixed sensor sees the object at -theta
   p->x     =  p->r * cosf(angle_rad) ;
   p->y     = -p->r * sinf(angle_rad) ;
-  p->color = color_for_height(height_mm) ;
+  p->sigma = sigma_mm ;
+  p->color = color_for_radius(p->r) ;
 
   __dmb() ;   // point fully written before core 0 sees valid
   p->valid = true ;
@@ -515,8 +532,12 @@ static void draw_hud(void)
 {
   static char buf[96] ;
   drawTextGLCD(10, 6, "ToF 3D Scanner  (live)", WHITE, BLACK) ;
-  snprintf(buf, sizeof(buf), "points %4d/%d   sensor->axis %d mm",
-           num_points, scan_levels * STEPS_PER_REV, (int)sensor_to_axis_mm) ;
+  if (sigma_cutoff_mm > 0)
+    snprintf(buf, sizeof(buf), "points %4d/%d   sensor->axis %d mm   keep sigma < %d mm",
+             num_points, scan_levels * STEPS_PER_REV, (int)sensor_to_axis_mm, sigma_cutoff_mm) ;
+  else
+    snprintf(buf, sizeof(buf), "points %4d/%d   sensor->axis %d mm   no sigma cutoff",
+             num_points, scan_levels * STEPS_PER_REV, (int)sensor_to_axis_mm) ;
   drawTextGLCD(10, 18, buf, WHITE, BLACK) ;
   snprintf(buf, sizeof(buf), "view yaw %5.1f  elev %5.1f  dist %4d mm  %-10s  mode %s",
            view_yaw, view_pitch, (int)cam_dist, auto_spin ? "(spinning)" : "",
@@ -539,31 +560,32 @@ static void draw_hud(void)
              tt_hz, turntable_rpm(), turntable_angle_deg(),
              turntable_steps_per_rev()) ;
   else
-    snprintf(buf, sizeof(buf), "turntable stopped  angle %5.1f deg  %.1f st/rev  (f <hz> to run)",
-             turntable_angle_deg(), turntable_steps_per_rev()) ;
+    snprintf(buf, sizeof(buf), "turntable stopped  angle %5.1f deg  %.1f st/rev  (scans at %lu Hz)",
+             turntable_angle_deg(), turntable_steps_per_rev(), (unsigned long)scan_hz) ;
   drawTextGLCD(10, 66, buf, tt_hz > 0.0f ? GREEN : WHITE, BLACK) ;
   int st = scan_state ;
   if (st == SCAN_RUN)
-    snprintf(buf, sizeof(buf), "carriage z %6.1f mm %s  scan level %d/%d (top %.0f mm)  rev %3d%%",
+    snprintf(buf, sizeof(buf), "carriage z %6.1f mm %s  level %d/%d (top %.0f mm)  rev %3d%%  slots %2d/%d",
              carriage_z_mm(), carriage_busy() ? "moving" : "      ",
              scan_level + 1, scan_levels, (scan_levels - 1) * Z_STEP_MM,
-             (int)(scan_rev_frac * 100.0f)) ;
+             (int)(scan_rev_frac * 100.0f), level_seen_count, STEPS_PER_REV) ;
   else
-    snprintf(buf, sizeof(buf), "carriage z %6.1f mm %s  scan %s  (top %.0f mm)",
+    snprintf(buf, sizeof(buf), "carriage z %6.1f mm %s  scan %s  (top %.0f mm, %.1f mm/s)",
              carriage_z_mm(), carriage_busy() ? "moving" : "      ",
-             (st == SCAN_IDLE && scan_hold) ? "done, held (r = live)" : scan_state_names[st],
-             (scan_levels - 1) * Z_STEP_MM) ;
+             (st == SCAN_IDLE && scan_hold) ? "done (r = clear)" : scan_state_names[st],
+             (scan_levels - 1) * Z_STEP_MM, carriage_speed_mm_s()) ;
   drawTextGLCD(10, 78, buf, st == SCAN_IDLE ? WHITE : YELLOW, BLACK) ;
   if (!tof_live.present)
     drawTextGLCD(10, 90, "ToF not detected (SDA=GPIO4 SCL=GPIO5), retrying", RED, BLACK) ;
-  drawTextGLCD(10, 466, "g=scan x=abort t=top u=jog o=zero z=st/mm f=hz a=axis c=st/rev m=mode r=clear",
+  drawTextGLCD(10, 466, "g=scan x=abort t=top q=sigma u=jog v=speed f=hz a=axis h=help (UART)",
                MED_GREEN, BLACK) ;
   for (int i = 0; i < (int)N_PALETTE; i++) {
-    fillRect(612, 440 - i * 16, 14, 14, height_palette[i]) ;
+    fillRect(612, 440 - i * 16, 14, 14, radius_palette[i]) ;
   }
-  drawTextGLCD(588, 456, "z=0", WHITE, BLACK) ;
-  snprintf(buf, sizeof(buf), "%d", (int)Z_MAX_MM) ;
-  drawTextGLCD(588, 316, buf, WHITE, BLACK) ;
+  drawTextGLCD(594, 443, "0", WHITE, BLACK) ;
+  snprintf(buf, sizeof(buf), "%d", (int)TABLE_RADIUS_MM) ;
+  drawTextGLCD(588, 443 - ((int)N_PALETTE - 1) * 16, buf, WHITE, BLACK) ;
+  drawTextGLCD(588, 440 - (int)N_PALETTE * 16, "r mm", WHITE, BLACK) ;
 }
 
 // ---- render thread (core 0) ----
@@ -640,16 +662,47 @@ static PT_THREAD (protothread_render(struct pt *pt))
 }
 
 // ---- serial command thread (core 0, UART0) ----
+static const char *help_lines[] = {
+  "--- commands (UART0) ---",
+  "scan:      g          start a scan",
+  "           x          abort, return carriage to z = 0",
+  "           t <mm>     scan top, 0-300 (5 mm levels)",
+  "           l <n>      levels per scan (same as t, in levels)",
+  "           q <mm>     skip readings with sigma >= mm (0 = off)",
+  "           r          clear points",
+  "carriage:  u <mm>     jog (negative = down)",
+  "           o          call this height z = 0",
+  "           v <mm/s>   carriage speed",
+  "           z <s/mm>   carriage steps per mm",
+  "turntable: f <hz>     step rate during scans (idle = stopped)",
+  "           c <steps>  steps per table revolution",
+  "           a <mm>     sensor face to turntable axis",
+  "view:      s          toggle auto-spin",
+  "           m          dots / wireframe / both",
+  "           y <deg>    yaw     p <deg>  pitch",
+  "           h          show this list",
+} ;
+#define N_HELP_LINES (sizeof(help_lines) / sizeof(help_lines[0]))
+
 static PT_THREAD (protothread_serial(struct pt *pt))
 {
   PT_BEGIN(pt);
   static char cmd ;
   static float val ;
+  static int line ;
+  static bool show_help = true ;
   PT_YIELD_usec(1000000) ;
-  sprintf(pt_serial_out_buffer, "ToF 3D Scanner -- VGA point cloud\n\r");
+  sprintf(pt_serial_out_buffer, "\n\rToF 3D Scanner -- VGA point cloud\n\r");
   serial_write ;
   while (1) {
-    sprintf(pt_serial_out_buffer, "cmd (g x t <mm> | u <mm> o z <s/mm> l <n> | f <hz> a <mm> c <steps> | s r m y p): ");
+    if (show_help) {
+      for (line = 0; line < (int)N_HELP_LINES; line++) {
+        sprintf(pt_serial_out_buffer, "%s\n\r", help_lines[line]) ;
+        serial_write ;
+      }
+      show_help = false ;
+    }
+    sprintf(pt_serial_out_buffer, "cmd (h = help): ");
     serial_write ;
     serial_read ;
     cmd = 0 ;
@@ -671,15 +724,40 @@ static PT_THREAD (protothread_serial(struct pt *pt))
         }
         break ;
       case 'f':
-        if (n == 2 && (val == 0.0f ||
-                       (val >= TT_MIN_STEP_HZ && val <= TT_MAX_STEP_HZ))) {
-          sprintf(pt_serial_out_buffer, "STEP output: %.3f Hz\n\r",
-                  turntable_set_rate((uint32_t)val)) ;
+        if (n == 2 && val >= TT_MIN_STEP_HZ && val <= TT_MAX_STEP_HZ) {
+          scan_hz = (uint32_t)val ;
+          sprintf(pt_serial_out_buffer, "scan turntable rate %lu Hz\n\r", (unsigned long)scan_hz) ;
         }
         else {
-          sprintf(pt_serial_out_buffer, "f <hz>: %u-%u, or 0 to stop\n\r",
-                  TT_MIN_STEP_HZ, TT_MAX_STEP_HZ) ;
+          sprintf(pt_serial_out_buffer, "f <hz>: %u-%u (now %lu)\n\r",
+                  TT_MIN_STEP_HZ, TT_MAX_STEP_HZ, (unsigned long)scan_hz) ;
         }
+        serial_write ;
+        break ;
+      case 'h': show_help = true ; break ;
+      case 'v':
+        if (n == 2 && val >= CAR_MIN_STEP_HZ / carriage_steps_per_mm()
+                   && val <= CAR_MAX_STEP_HZ / carriage_steps_per_mm()) {
+          carriage_set_speed_mm_s(val) ;
+          sprintf(pt_serial_out_buffer, "carriage speed %.2f mm/s (next move)\n\r", val) ;
+        }
+        else
+          sprintf(pt_serial_out_buffer, "v <mm/s>: %.2f-%.1f (now %.2f)\n\r",
+                  CAR_MIN_STEP_HZ / carriage_steps_per_mm(),
+                  CAR_MAX_STEP_HZ / carriage_steps_per_mm(), carriage_speed_mm_s()) ;
+        serial_write ;
+        break ;
+      case 'q':
+        if (n == 2 && val >= 0.0f && val <= 1000.0f) {
+          sigma_cutoff_mm = (int)val ;
+          if (sigma_cutoff_mm > 0)
+            sprintf(pt_serial_out_buffer, "keeping readings with sigma < %d mm\n\r", sigma_cutoff_mm) ;
+          else
+            sprintf(pt_serial_out_buffer, "sigma cutoff off\n\r") ;
+        }
+        else
+          sprintf(pt_serial_out_buffer, "q <mm>: drop readings with sigma >= mm, 0 = off (now %d)\n\r",
+                  sigma_cutoff_mm) ;
         serial_write ;
         break ;
       case 'a':
@@ -707,8 +785,6 @@ static PT_THREAD (protothread_serial(struct pt *pt))
       case 'g':
         if (scan_state != SCAN_IDLE)
           sprintf(pt_serial_out_buffer, "scan already %s\n\r", scan_state_names[scan_state]) ;
-        else if (turntable_rate_hz() <= 0.0f)
-          sprintf(pt_serial_out_buffer, "start the turntable first (f <hz>)\n\r") ;
         else {
           scan_start_request = true ;
           sprintf(pt_serial_out_buffer, "scan: %d levels x %.0f mm\n\r", scan_levels, Z_STEP_MM) ;
@@ -791,7 +867,7 @@ static PT_THREAD (protothread_wire_helper(struct pt *pt))
 // ---- ToF thread (core 1): reads the sensor and files each reading into the ring ----
 static void file_reading(void)
 {
-  if (carriage_busy()) return ;   // sensor is between levels
+  if (carriage_busy() || turntable_rate_hz() <= 0.0f) return ;
   if (scan_hold || scan_state == SCAN_ABORT || scan_state == SCAN_RETURN) return ;
   float z = carriage_z_mm() ;
   int level = (int)lroundf(z / Z_STEP_MM) ;
@@ -802,8 +878,17 @@ static void file_reading(void)
   float angle = turntable_angle_deg() - deg_per_s * tof_live.budget_ms * 0.0005f ;
   angle = fmodf(angle + 360.0f, 360.0f) ;
   int step = (int)lroundf(angle * STEPS_PER_REV / 360.0f) % STEPS_PER_REV ;
-  float tof = (tof_live.range_status == 0) ? (float)tof_live.distance_mm : TOF_MISS ;
-  add_scan_point(level, step, z, step * (2.0f * PI_F / STEPS_PER_REV), tof) ;
+  // doubtful readings (mixed edge returns) don't overwrite the slot, but still count as seen
+  bool doubtful = sigma_cutoff_mm > 0 && tof_live.sigma_mm >= sigma_cutoff_mm ;
+  if (!doubtful) {
+    float tof = (tof_live.range_status == 0) ? (float)tof_live.distance_mm : TOF_MISS ;
+    add_scan_point(level, step, z, step * (2.0f * PI_F / STEPS_PER_REV), tof,
+                   tof_live.sigma_mm) ;
+  }
+  if (level == level_tracked && !level_seen[step]) {
+    level_seen[step] = true ;
+    level_seen_count = level_seen_count + 1 ;
+  }
 }
 
 static PT_THREAD (protothread_tof(struct pt *pt))
@@ -827,6 +912,7 @@ static PT_THREAD (protothread_scan(struct pt *pt))
 {
   PT_BEGIN(pt);
   static uint32_t rev_start ;
+  static uint32_t applied_hz ;
   while (1) {
     PT_YIELD_UNTIL(pt, scan_start_request) ;
     scan_start_request = false ;
@@ -835,20 +921,30 @@ static PT_THREAD (protothread_scan(struct pt *pt))
     clear_scan() ;
     carriage_move_to_mm(0.0f) ;
     PT_YIELD_UNTIL(pt, !carriage_busy()) ;
+    applied_hz = scan_hz ;
+    turntable_set_rate(applied_hz) ;
 
     for (scan_level = 0; scan_level < scan_levels && scan_state == SCAN_RUN; scan_level++) {
       scan_rev_frac = 0.0f ;
       carriage_move_to_mm(scan_level * Z_STEP_MM) ;
       PT_YIELD_UNTIL(pt, !carriage_busy()) ;
       PT_YIELD_usec(SETTLE_US) ;
+      for (int s = 0; s < STEPS_PER_REV; s++) level_seen[s] = false ;
+      level_seen_count = 0 ;
+      level_tracked = scan_level ;
       rev_start = turntable_steps() ;
+      // at least one revolution, then until every slot has a reading (capped)
       while (scan_state == SCAN_RUN) {
+        if (scan_hz != applied_hz) { applied_hz = scan_hz ; turntable_set_rate(applied_hz) ; }
         scan_rev_frac = (turntable_steps() - rev_start) / turntable_steps_per_rev() ;
-        if (scan_rev_frac >= 1.0f) break ;
+        if (scan_rev_frac >= 1.0f && level_seen_count >= STEPS_PER_REV) break ;
+        if (scan_rev_frac >= MAX_REVS_PER_LEVEL) break ;
         PT_YIELD_usec(10000) ;
       }
+      level_tracked = -1 ;
     }
 
+    turntable_set_rate(0) ;
     scan_hold = true ;
     scan_state = SCAN_RETURN ;
     PT_YIELD_UNTIL(pt, !carriage_busy()) ;
@@ -877,10 +973,8 @@ int main()
   initVGA() ;
   tof_init() ;   // blocks ~20 ms, so before the schedulers start
   encoder_init() ;
-  turntable_init() ;   // PWM wrap IRQ lands on core 0
-  turntable_set_rate(TURNTABLE_START_HZ) ;
+  turntable_init() ;
   carriage_init() ;   // z = 0 wherever the carriage is now
-  scan_start_request = true ;   // scan starts at power-up / reset
 
   sem_init(&sem_wire_start, 0, 1) ;
   sem_init(&sem_wire_done, 0, 1) ;

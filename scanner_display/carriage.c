@@ -14,6 +14,7 @@ static volatile int     dir ;           // +1 up, -1 down
 static volatile bool    step_high ;
 static volatile bool    busy ;
 static volatile float   steps_per_mm = CAR_STEPS_PER_MM ;
+static volatile float   speed_mm_s = CAR_SPEED_MM_S ;
 
 // one call per half period: rising edge, then falling edge counts the step
 static bool step_cb(repeating_timer_t *t)
@@ -39,10 +40,13 @@ static bool move_steps(int32_t n)
   dir = n > 0 ? 1 : -1 ;
   gpio_put(CAR_DIR_PIN, n > 0 ? CAR_DIR_UP : !CAR_DIR_UP) ;
   sleep_us(2) ;                         // DRV8825 DIR setup time
+  float hz = speed_mm_s * steps_per_mm ;
+  if (hz < CAR_MIN_STEP_HZ) hz = CAR_MIN_STEP_HZ ;
+  if (hz > CAR_MAX_STEP_HZ) hz = CAR_MAX_STEP_HZ ;
   remaining = n > 0 ? n : -n ;
   step_high = false ;
   busy = true ;
-  add_repeating_timer_us(-(int64_t)(500000u / CAR_STEP_HZ), step_cb, NULL, &timer) ;
+  add_repeating_timer_us(-(int64_t)(500000.0f / hz), step_cb, NULL, &timer) ;
   return true ;
 }
 
@@ -108,4 +112,14 @@ void carriage_set_steps_per_mm(float s)
 float carriage_steps_per_mm(void)
 {
   return steps_per_mm ;
+}
+
+void carriage_set_speed_mm_s(float v)
+{
+  speed_mm_s = v ;
+}
+
+float carriage_speed_mm_s(void)
+{
+  return speed_mm_s ;
 }

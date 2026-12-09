@@ -2,8 +2,8 @@
  * Turntable stepper (DRV8825), driven by a hardware-PWM STEP signal.
  *
  * Based on motor_code/pwm-demo.c: the PWM frequency is the step rate, ~50%
- * duty. Each PWM period is exactly one STEP pulse, so a PWM wrap interrupt
- * counts steps and gives the turntable angle.
+ * duty. Each PWM period is exactly one STEP pulse, so the step count (and the
+ * turntable angle) is computed from the exact PWM period and elapsed time.
  *
  * WIRING
  *  - GPIO 2 ---> DRV8825 STEP

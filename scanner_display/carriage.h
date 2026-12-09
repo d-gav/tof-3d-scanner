@@ -23,7 +23,9 @@
 #define CAR_DIR_PIN        7
 #define CAR_DIR_UP         0          // DIR level that moves the carriage up (checked on hardware)
 #define CAR_STEPS_PER_MM   200.0f     // checked: u 5 moves exactly 5 mm
-#define CAR_STEP_HZ        800u       // carriage step rate
+#define CAR_SPEED_MM_S     4.0f       // default speed (800 steps/s); "v <mm/s>" at run time
+#define CAR_MIN_STEP_HZ    10.0f
+#define CAR_MAX_STEP_HZ    5000.0f
 
 void    carriage_init(void) ;
 bool    carriage_move_to_mm(float z_mm) ;   // false if already moving
@@ -34,5 +36,7 @@ float   carriage_z_mm(void) ;
 void    carriage_set_zero(void) ;
 void    carriage_set_steps_per_mm(float s) ;
 float   carriage_steps_per_mm(void) ;
+void    carriage_set_speed_mm_s(float v) ;   // takes effect on the next move
+float   carriage_speed_mm_s(void) ;
 
 #endif // CARRIAGE_H_
