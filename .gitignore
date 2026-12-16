@@ -11,3 +11,8 @@ cmake-build-*/
 # OS clutter
 .DS_Store
 Thumbs.db
+
+# Report build output
+report/out/
+report/_expanded.md
+__pycache__/
