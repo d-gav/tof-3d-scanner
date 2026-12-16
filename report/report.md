@@ -3,20 +3,21 @@ title: "ToF 3D Scanner"
 subtitle: "ECE 5730 Final Project"
 author:
   - TODO name (deg273)
+  - Akmal Rupasingha (ar2346)
   - TODO partner name (netid)
 date: December 2026
 lang: en
 ---
 
 <div class="video">
-<iframe src="https://www.youtube.com/embed/TODO_VIDEO_ID" title="Project demo video" allowfullscreen></iframe>
+<iframe src="https://www.youtube.com/embed/DaVkLRCv9Ag" title="Project demo video" allowfullscreen></iframe>
 </div>
 
 # Project Introduction
 
-TODO: one or two sentences on what the project is. Then a paragraph on what it does and why it's interesting.
+We built a 3D scanner that measures a real object with a laser distance sensor and draws a 3D model of it, live, on a VGA monitor. The whole system, including two stepper motors, the sensor, and the graphics, runs on a single Raspberry Pi Pico 2 (RP2350).
 
-A VL53L4CD time-of-flight sensor on a stepper-driven carriage measures the distance to an object turning on a stepper turntable. Each reading becomes a point in cylindrical coordinates (r, θ, z). The RP2350 draws the growing scan as a 3D point cloud or wireframe on a VGA monitor, with rotary encoders to move the camera.
+The object sits on a turntable driven by a stepper motor, and a VL53L4CD time-of-flight sensor rides on a second, stepper-driven carriage that moves up and down beside it. As the table spins, the sensor measures the distance to the object's surface about 20 times a second. Each reading is combined with the turntable's angle and the sensor's height to become one point in cylindrical coordinates $(r, \theta, z)$. The scanner works level by level: one full revolution at each height, then up 5 mm. The point cloud builds up on screen as the scan runs, drawn as dots or a wireframe, and three rotary encoders let us orbit and zoom the camera around the model while it grows. What makes the project interesting is that it brings three very different jobs onto one microcontroller at the same time: precise motor timing, reading a sensor that counts single photons of laser light, and real-time 3D graphics at 60 frames per second. 
 
 # High Level Design
 
@@ -24,12 +25,19 @@ A VL53L4CD time-of-flight sensor on a stepper-driven carriage measures the dista
 
 TODO: where the idea came from, and prior work on turntable scanners.
 
-## Background math
+## Background Math and Sensor Model
 
-<!-- area: sensor reads -->
-### Sensor model
+Our distance sensor is a time-of-flight sensor (the VL53L4CD). It measures distance the way you might time an echo, but with light. The sensor fires very short pulses of invisible infrared laser light and has a grid of tiny detectors sensitive enough to catch single particles of light (photons) as they bounce back. For each photon, it records how long after the pulse it arrived. Light travels at a known speed, so the round-trip time $t$ gives the distance:
 
-TODO: how time of flight measures distance, the ~18° field of view, and what sigma, signal and ambient mean.
+$$
+d = \frac{c\,t}{2}
+$$
+
+where $c$ is the speed of light, and we divide by 2 because the light travels to the object and back.
+
+One reading takes 50 ms, during which the sensor fires many pulses and keeps a tally of when each photon arrived. Laser photons that bounced off the object all arrive at about the same time, so they pile up into a peak. Background light from the room arrives at random times, so it forms a flat floor under that peak. The sensor reports the distance at the center of the peak, along with a few other values: a status code (0 means the reading is valid), the signal rate (how much laser light came back), the ambient rate (how much room light it saw), and sigma. Sigma is the sensor's own estimate of how far off the distance might be, in millimeters, like a plus-or-minus. A tall, narrow peak gives a small sigma; a short or wide peak, or a lot of room light, gives a large one.
+
+The laser also spreads out in a cone about $18^\circ$ wide, so the sensor measures a small patch of the object instead of a single point. This matters most at an object's edge, where part of the cone hits the object and part hits whatever is behind it. The photons then come back at two different times, and the sensor averages them into a distance somewhere behind the real edge. Because the photons are spread out instead of forming one sharp peak, that reading also gets a high sigma, which is how we detect and remove these readings (see Program details).
 
 <!-- area: motor control and estimation -->
 ### Estimating angle and height
@@ -40,7 +48,15 @@ $$
 r = d_\text{axis} - d_\text{ToF}, \qquad x = r\cos\theta, \qquad y = -r\sin\theta
 $$
 
-TODO: steps per revolution and microstepping (1600 steps per table turn), the angle from elapsed time × PWM period, and the timing-budget correction to mid-measurement.
+Our motors are stepper motors, which turn a small, fixed amount every time they receive an electrical pulse. That means we never need a sensor to measure where the turntable is: we always know, because we are the ones sending every pulse. It takes 1600 pulses to turn the table one full revolution, so each pulse moves the table $360^\circ / 1600 = 0.225^\circ$. To find the table's angle, we divide the number of pulses sent so far by 1600 to get how far around the table is, then multiply by $360^\circ$:
+
+$$
+\theta = \frac{\text{pulses sent}}{1600} \times 360^\circ
+$$
+
+(the count wraps back to zero after every full turn).
+
+The pulses come from a hardware timer (PWM) that sends them at a steady rate, 100 per second during a scan. So instead of counting each pulse as it goes out, we multiply how long the table has been spinning by that rate, which gives the exact count even when the processor is busy. A single distance reading takes 50 ms, and the table keeps turning during that time, so we label each reading with the table's angle at the middle of its 50 ms measurement. The sensor's height works the same way. The carriage motor counts every step it takes up or down, and since 200 steps move the sensor 1 mm, its height is the step count divided by 200. With the angle, the height, and the radius from the equation above, every reading becomes a point in 3D.
 
 <!-- area: graphics (deg273) -->
 ### 3D projection
@@ -71,8 +87,12 @@ TODO graphics: double buffering at 60 fps, projecting once per point, splitting 
 <!-- area: motor control and estimation -->
 TODO motors: hardware PWM with a time-based step count vs. counting steps in an interrupt; no limit switch.
 
+We chose stepper motors instead of regular DC motors with encoders. A stepper motor is open loop: every pulse moves it a fixed amount, so we know where it is just by knowing how many pulses we sent, with no sensor needed. A DC motor with an encoder is closed loop: the encoder measures where the motor actually is, and a PID controller keeps adjusting the motor until it reaches a target angle. Closed loop is more robust, but it needs an extra sensor and careful tuning. Our turntable never needs to stop at a target angle. It just spins slowly and steadily, and we only need to know where it is each time a reading comes in. Counting pulses already tells us that, so a closed-loop system would have added work without making the scan better. The downside of open loop is that if the motor ever skipped a step, nothing would notice. We avoid that by spinning slowly, keeping the load light, and never suddenly stopping and restarting the table during a scan.
+
 <!-- area: sensor reads -->
-TODO sensor: fixed field of view vs. resolution, timing budget vs. readings per second.
+The sensor's laser spreads out in a cone about $18^\circ$ wide, so instead of measuring a single point, it measures a patch of the object that gets bigger the farther away the object is. At 200 mm, that patch is roughly 60 mm across. This rounds off sharp corners and blurs small details. Moving the sensor closer makes the patch smaller and the edges sharper, but the sensor still has to sit far enough back to fit the widest object we want to scan. We accepted some rounding as a limit of the sensor, and handled the worst readings at edges in software instead.
+
+The second tradeoff is how long each reading takes, called the timing budget. A longer budget lets the sensor collect more photons, which makes each reading less noisy, but it also means fewer readings per second. We kept the default of 50 ms, which gives about 20 readings per second. Because we split each revolution into 72 angle slots of $5^\circ$ each, the table can't spin too fast, or it would skip past slots without a reading. The sigma cutoff is also a balance: if it is too strict, good readings get thrown away and the scan has holes; if it is too loose, bad edge readings show up as spikes. We chose 2 mm and made it adjustable while the scanner runs with the `q` command.
 
 ## Standards and patents
 
@@ -129,7 +149,7 @@ TODO: the mechanical build (turntable, carriage and lead screw, sensor mount), w
 - TODO assembly: the GPIO 4 STEP/SDA conflict, the encoder filter capacitor, wire length limiting carriage travel.
 
 <!-- area: sensor reads -->
-- TODO sensor: noisy mixed-return points at edges (the sigma cutoff), the wide field of view.
+- Our first scans had stray points at the edges of objects that landed behind where the object actually was. This happened because the laser's cone was partly hitting the object and partly hitting the background, so the sensor averaged the two distances together. We noticed that these readings always came with a high sigma, so we added a filter that throws out any reading with a sigma of 2 mm or more, which removed most of these points. The wide cone also rounds off sharp corners, which no software filter can fully fix: scans of a rectangular wooden block came out as a rounded rectangle. We also found that the scan depends heavily on the sensor-to-axis distance we enter. With the default of 235 mm, the straight faces of the same block came out curved and warped. After changing it to 250 mm with the `a` command, the faces came out straight. This is because every point's radius is calculated by subtracting the reading from that distance, so if the distance is wrong, every point is shifted by the same amount and flat faces bend.
 
 # Results
 
