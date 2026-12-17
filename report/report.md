@@ -2,9 +2,9 @@
 title: "ToF 3D Scanner"
 subtitle: "ECE 5730 Final Project"
 author:
-  - TODO name (deg273)
+  - Demetrios Gavalas (deg273)
   - Akmal Rupasingha (ar2346)
-  - TODO partner name (netid)
+  - Parishee Bajaj (pb587)
 date: December 2026
 lang: en
 ---
@@ -22,6 +22,7 @@ The object sits on a turntable driven by a stepper motor, and a VL53L4CD time-of
 # High Level Design
 
 ## Rationale and sources
+We were inspired by a past project in ECE 4760 called the PicoScope by 
 
 TODO: where the idea came from, and prior work on turntable scanners.
 
@@ -134,8 +135,17 @@ TODO: the [level][slot] grid as a mesh, cylindrical → Cartesian at insert, per
 : Pin assignments
 
 ### Assembly
+We used a motors to driver our turntable and linear actuator, and for both we used a NEMA-17 stepper motor from Adafruit. We drove both motors using the two Adafruit TMC2209 Stepper Motor Driver Breakout Board. We chose both of these parts because of the extensive documentation and software library Adafruit provided. 
 
-TODO: the mechanical build (turntable, carriage and lead screw, sensor mount), wiring, the DRV8825 drivers and their microstepping pins, and the power supply.
+The target object is placed on a constantly rotating turntable to allow for it circumferentially scanned. Since our motor was not driving any other gears and would not be placed under unreasonable load, we decided to affix the end of motor shift directly to the center of the turntable. We did this by 3-D printing a disk that we could slot into the end of the shaft and then glued that disk to the bottom of our 3-D printed turntable platform. This way we were able to achieve a 1:1 rotation between the motor and the turntable.
+
+The sensor had to move up and down finite amounts, pausing at each step to get a complete circumferential scan. To achieve this, we needed an accurate linear actuator that would be able to move the same amount in each step without drift. We attached our motor using a shaft coupler to a threaded rod with a lead screw. The lead screw was then attached to a linear guide rail that would allow for the screw to move up or down as the motor rotated but also stay at a constant height/point on the threaded rod when the motor was stationary. The guide rail and the motor + threaded rod system were both screwed onto a plank of wood to provide a strong, portable base and ensure that both that the rod and guide rail were always parallel to each other 
+
+The VL53L4CD ToF sensor was clamped in between the 2 metal platforms that screw together to join the lead screw to the linear guide rail. Since the sensor was relatively light we did not need to worry about using any extra mounting. 
+
+We used one breadboard for all of our wiring coming to the RP2350. We connected the wiring coming out of both motors to the drivers on our breadboard. We left the microstep pins disconnected on both of the drivers so each pulse we sent the drivers corresponded with 1/8 of a full step. For the ToF sensor we used a JST PH connector and extended the wires to allow for it to connect to the breadboard as the sensor travels to the tallest part of the threaded rod. 
+
+We used a 12V power supply to drive each of the motors since we were surpassing current limit if we drove both motors with the same supply. The ToF sensor was powered off the 3.3V output on the RP2350. 
 
 ## Things that didn't work
 
