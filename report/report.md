@@ -220,8 +220,6 @@ The frame for a full scan at default zoom and rotation with meshing is 14,487 us
 # Conclusions
 Overall, we were impressed with our results, as we were able to get a system that worked very close to our initial proposal. The limitations of the system were primarily based on the quality of the ToF sensor readings which we expected going in. An unexpected challenge was assembling the rig. It took some time to decide on a design that worked. Ultimately it limited the quality of the finished scan and made the system harder to use: we had to manually align the sensor with the turntable center each time, which was a time-consuming and error-prone process.
 
-TODO: intellectual property: the code you reused (ST VL53L4CD ULD driver, BSD-3; V. Hunter Adams' VGA and protothreads libraries).
-
 # Appendix A: Permissions
 
 The group approves this report for inclusion on the course website.
@@ -240,8 +238,7 @@ The group approves the video for inclusion on the course YouTube channel.
 ![Electrical schematic of the Pico 2 connections to the VL53L4CD sensor, stepper motor drivers, VGA resistor DAC, and rotary encoders.](images/scanner_schematic.svg)
 
 # Appendix C: Code
-
-Source: TODO repo link if public.
+https://github.com/d-gav/tof-3d-scanner
 
 ## scanner.c
 
@@ -261,14 +258,15 @@ Source: TODO repo link if public.
 
 # Appendix D: Work Distribution
 
-- Graphics: TODO name (deg273)
-- Motor control and estimation: TODO
-- Assembly: TODO
-- Sensor reads: TODO
+- Graphics: Demetrios
+- Motor control and estimation: Akmal & Parishee
+- Assembly: Parishee
+- Sensor reads: Demetrios
 
 # References
 
 - Breakout board overview and pinouts. [Adafruit VL53L4CD guide](https://learn.adafruit.com/adafruit-vl53l4cd-time-of-flight-distance-sensor/overview)
 - Sensor specifications and application schematic. [STMicroelectronics VL53L4CD datasheet](https://www.st.com/resource/en/datasheet/vl53l4cd.pdf)
-
-TODO: datasheets (VL53L4CD, DRV8825, RP2350) and the course pages you used.
+- Stepper motor driver breakout board overview. [Adafruit TMC2209 guide](https://learn.adafruit.com/adafruit-tmc2209-stepper-motor-driver-breakout-board/overview)
+- [V. Hunter Adams’ rotary encoder guide](https://vanhunteradams.com/Pico/Galton/Rotary_Encoder.html)
+- [V. Hunter Adams’ VGA guide](https://vanhunteradams.com/Pico/VGA/VGA.html)
