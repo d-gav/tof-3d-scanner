@@ -10,7 +10,7 @@ lang: en
 ---
 
 <div class="video">
-<iframe src="https://www.youtube.com/embed/DaVkLRCv9Ag" title="Project demo video" allowfullscreen></iframe>
+<iframe src="https://www.youtube.com/embed/DaVkLRCv9Ag" title="Project demo video" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
 </div>
 
 # Project Introduction
@@ -22,7 +22,7 @@ The object sits on a turntable driven by a stepper motor, and a VL53L4CD time-of
 # High Level Design
 
 ## Rationale and sources
-We were inspired by a past project in ECE 4760 called the PicoScope by Mac Marsh, Dalton Luce, Arnav Muthiayan. They used a rotating ToF sensor to create a LiDAR system. At its core, they used the ToF sensor to map the distance of items facing outwardly from the axis of rotation. We wanted to see if we could rotate an object and use a ToF sensor into the axis of rotation to map the surface of different objects and display a point cloud onto the VGA display. 
+We were inspired by a past project in ECE 4760 called the [PicoScope](https://ece4760.github.io/Projects/Spring2025/am2589_dcl252_mpm297/index.html) by Mac Marsh, Dalton Luce, Arnav Muthiayan. They used a rotating ToF sensor to create a LiDAR system. At its core, they used the ToF sensor to map the distance of items facing outwardly from the axis of rotation. We wanted to see if we could rotate an object and use a ToF sensor into the axis of rotation to map the surface of different objects and display a point cloud onto the VGA display. 
 
 ## Background Math and Sensor Model
 
@@ -123,16 +123,17 @@ The threads pass data through a few shared variables instead of queues or messag
 <!-- area: sensor reads -->
 ### Sensor reads
 
-We used Claude Code to port ST's VL53L4CD ultra lite driver (ULD) to the Pico SDK. The sensor is on I2C0 at 400 kHz. `tof_init()` runs once in main before the threads start. `tof_service()` is called every 2 ms by `protothread_tof`. A service call may not have ready data, in which case the function returns immediately. When a reading is ready, the sensor interrupt is cleared and the distance and sigma values are copied, and then increments a `count` variable. 
+We used Claude Code to port ST's VL53L4CD ultra lite driver (ULD) to the Pico SDK. The sensor is on I2C0 at 400 kHz. `tof_init()` runs once in main before the threads start. `tof_service()` is called every 2 ms by `protothread_tof`. A service call may not have ready data, in which case the function returns immediately. When a reading is ready, the sensor interrupt is cleared and the distance and sigma values are copied into `tof_live`, and `count` is incremented. 
 
 <!-- area: motor control and estimation -->
 ### Motor control and scan sequencing
 
-The STEP pin of the turntable (GPIO 2) is driven at a 50% duty cycle PWM channel. The default scan rate is 100 steps/s which is 1 RPM. `turntable_steps()` computes the count of steps from the time since the turntable rate was last set based on the clock divider and PWM period. Each time the rate changes, the start time, step count, divider, and PWM period are recorded.
+The STEP pin of the turntable (GPIO 2) is driven by a PWM channel at a 50% duty cycle. The default scan rate is 100 steps/s, which is one revolution every 16 s, or 3.75 RPM. `turntable_steps()` computes the count of steps from the time since the turntable rate was last set based on the clock divider and PWM period. Each time the rate changes, the start time, step count, divider, and PWM period are recorded.
 
-The STEP pin of the sensor carriage (GPIO 6) is toggled by a repeating timer . The falling edge updates the position in steps.
+The STEP pin of the sensor carriage (GPIO 6) is toggled by a repeating timer. The falling edge updates the position in steps.
 
 The scan sequence is controlled with `protothread_scan`, and follows a general sequence.
+
 1. Clear the grid, move the carriage to $z = 0$, and start the turntable.
 2. For each level: move up 5 mm, wait 200 ms for the carriage to settle, and reset that level's coverage.
 3. Stay on the level until the table has made at least one full revolution and every one of the 72 slots has a reading. If some slots are still empty after 3 revolutions, move on anyway.
@@ -141,21 +142,21 @@ The scan sequence is controlled with `protothread_scan`, and follows a general s
 <!-- area: graphics (deg273) -->
 ### Graphics
 
-<!-- TODO: rewrite these draft bullets as prose -->
+Points are stored in a fixed size `grid[61][72]` data structure, indexed by height and angle in $5$ mm / $5^\circ$ steps. Each cell in the grid stores:
 
-Points are stored in a fixed size `grid[61][72]` data structure, indexed by height and angle in $5$ mm / $5^\circ$ steps. Each cell in the grid stores 
 - $r$, $\theta$ and $z$
 - cached $x$ and $y$
 - sigma
 - a color
 - a `valid` flag
-`add_scan_point`, on core 1 computes $r$, $x$, and $y$ as well as the color. A memory barrier separates writes to the data fields with the valid bit write, so half-written cells aren't read by core 0. 8 colors are assigned based on the radius field. 
 
-The frame loop `protothread_render` runs on core 0. On each frame it waits for `vsync`, reads from the encoders, and updates the sine and cosine values for the elevation and yaw indicated by the endcoders. Then, it clears the buffer, draws the static parts of the UI, the table circle and axis. Then, it projects every point and draws the dots, and finally it draws text. 
+`add_scan_point`, on core 1, computes $r$, $x$, and $y$ as well as the color. A memory barrier separates the writes to the data fields from the write to the valid flag, so half-written cells aren't read by core 0. 8 colors are assigned based on the radius field. 
+
+The frame loop `protothread_render` runs on core 0. On each frame it waits for `vsync`, reads from the encoders, and updates the sine and cosine values for the elevation and yaw indicated by the encoders. Then, it clears the buffer, draws the static parts of the UI, the table circle and axis. Then, it projects every point and draws the dots, and finally it draws text. 
 
 To project the points, we iterate through the `grid` and call `project` on each cell. Points are meshed based on their neighbors in the `grid`, so each cell has an edge with `[l][s+1]`, `[l+1][s]`. Missing or rejected readings have invalid cells, an edge is skipped if its neighbors are not valid. To efficiently draw lines without missing frames we use Bresenham's algorithm along with 4 bit color. For large numbers of points however the frame thread will still miss timing, especially when zoomed in. 
 
-The camera is controlled with 3 rotary encoders for pitch, yaw, and zoom respectively. Interrupts are triggered on the falling edge of terminal A of the encoder, and reads B for the encoder direction. The A pins are debounced with a 10 uf capacitor. 
+The camera is controlled with 3 rotary encoders for pitch, yaw, and zoom respectively. Interrupts are triggered on the falling edge of terminal A of the encoder, and the handler reads B for the direction. The A pins are debounced with a 10 µF capacitor. 
 
 ## Hardware details
 
@@ -180,7 +181,7 @@ The camera is controlled with 3 rotary encoders for pitch, yaw, and zoom respect
   <figcaption><em>Graphic generated by Claude Opus 5.5, prompted with each component and labeled specification.</em></figcaption>
 </figure>
 
-We used motors to drive our turntable and linear actuator, and for both we used a NEMA-17 stepper motor from Adafruit. We drove both motors using two Adafruit TMC2209 Stepper Motor Driver Breakout Board. We chose both of these parts because of the extensive documentation and software library Adafruit provided. 
+We used motors to drive our turntable and linear actuator, and for both we used a NEMA-17 stepper motor from Adafruit. We drove both motors using two DRV8825 stepper motor driver boards. We chose both of these parts because of the extensive documentation and software library Adafruit provided. 
 
 The target object is placed on a constantly rotating turntable so that it can be scanned all the way around. Since our motor was not driving any other gears and would not be placed under unreasonable load, we decided to affix the end of the motor shaft directly to the center of the turntable. We did this by 3-D printing a disk that we could slot into the end of the shaft and then glued that disk to the bottom of our 3-D printed turntable platform. This way we were able to achieve a 1:1 rotation between the motor and the turntable.
 
@@ -194,10 +195,10 @@ We used a 12V power supply to drive each of the motors since we were surpassing 
 
 ## Things that didn't work
 
-We had to make several optimizations for the graphics to draw to the screen fast enough. For one, the library's line drawing was too slow for full wireframe animations. We ameliorated this by writing lines directly into the frame buffer using Bresenham's line algorithm. Still, frames will overrun when the mess is zoomed in as long lines run off the screen. We add an option to disable meshing for more performant rendering of large meshes.
+We had to make several optimizations for the graphics to draw to the screen fast enough. For one, the library's line drawing was too slow for full wireframe animations. We ameliorated this by writing lines directly into the frame buffer using Bresenham's line algorithm. Still, frames will overrun when the mesh is zoomed in as long lines run off the screen. We added an option to disable meshing for more performant rendering of large meshes.
 
 <!-- area: assembly -->
-We initially tried to follow this Adafruit guide (https://learn.adafruit.com/stepper-motor-turntable/overview) to create a turntable since all the CAD files were available for us to print. After we printed out all of our parts we realized the stepper motor that we were using was too tall for the casing and also we needed to harvest a part from an IKEA Lazy Susan that we did not have. After re-assessing and realizing that we wouldn't be putting a huge load on the turn table we decided to simply glue our motor shaft to the same turntable platform that we had printed earlier.
+We initially tried to follow this [Adafruit stepper motor turntable guide](https://learn.adafruit.com/stepper-motor-turntable/overview) to create a turntable since all the CAD files were available for us to print. After we printed out all of our parts we realized the stepper motor that we were using was too tall for the casing and also we needed to harvest a part from an IKEA Lazy Susan that we did not have. After re-assessing and realizing that we wouldn't be putting a huge load on the turntable we decided to simply glue our motor shaft to the same turntable platform that we had printed earlier.
 
 
 <!-- area: sensor reads -->
@@ -214,12 +215,20 @@ We initially tried to follow this Adafruit guide (https://learn.adafruit.com/ste
 </figure>
 
 
-The frame for a full scan at default zoom and rotation with meshing is 14,487 us. With meshing disabled, this dips to 9,210 us. 
+The frame for a full scan at default zoom and rotation with meshing is 14,487 µs. With meshing disabled, this dips to 9,210 µs. 
 
 # Conclusions
 Overall, we were impressed with our results, as we were able to get a system that worked very close to our initial proposal. The limitations of the system were primarily based on the quality of the ToF sensor readings which we expected going in. An unexpected challenge was assembling the rig. It took some time to decide on a design that worked. Ultimately it limited the quality of the finished scan and made the system harder to use: we had to manually align the sensor with the turntable center each time, which was a time-consuming and error-prone process.
 
-TODO: intellectual property: the code you reused (ST VL53L4CD ULD driver, BSD-3; V. Hunter Adams' VGA and protothreads libraries).
+## Intellectual property
+
+We reused code from three sources, and all of it is credited in the source files:
+
+- The VGA driver (`vga16_graphics_v3`, with its PIO programs) and the turntable's PWM setup come from V. Hunter Adams' [RP2040 demo code](https://github.com/vha3/Hunter-Adams-RP2040-Demos) for the course.
+- The protothreads header (`pt_cornell_rp2040_v1_4.h`) is Bruce Land's version for the course, built on Adam Dunkels' protothreads, which is BSD licensed.
+- The sensor driver in `lib/vl53l4cd` is a port of ST's VL53L4CD ultra lite driver, taken from the [stm32duino/VL53L4CD](https://github.com/stm32duino/VL53L4CD) library. It is BSD-3 licensed, and the port keeps ST's copyright notice. We used Claude Code to port it from Arduino C++ to C on the Pico SDK.
+
+The rest of the firmware is our own. We did not sign any non-disclosure agreements to get parts or sample code, and we did not use any trademarked names beyond describing the parts we bought.
 
 # Appendix A: Permissions
 
@@ -233,7 +242,7 @@ TODO: schematic image.
 
 # Appendix C: Code
 
-Source: TODO repo link if public.
+The full source is on GitHub at [d-gav/tof-3d-scanner](https://github.com/d-gav/tof-3d-scanner).
 
 ## scanner.c
 
@@ -253,11 +262,28 @@ Source: TODO repo link if public.
 
 # Appendix D: Work Distribution
 
-- Graphics: TODO name (deg273)
+- Graphics: Demetrios Gavalas (deg273)
 - Motor control and estimation: TODO
 - Assembly: TODO
 - Sensor reads: TODO
 
 # References
 
-TODO: datasheets (VL53L4CD, DRV8825, RP2350) and the course pages you used.
+Datasheets:
+
+- [VL53L4CD time-of-flight sensor](https://www.st.com/resource/en/datasheet/vl53l4cd.pdf), STMicroelectronics
+- [DRV8825 stepper motor driver](https://www.ti.com/lit/ds/symlink/drv8825.pdf), Texas Instruments, and the [Pololu DRV8825 carrier](https://www.pololu.com/product/2133)
+- [RP2350](https://datasheets.raspberrypi.com/rp2350/rp2350-datasheet.pdf) and [Raspberry Pi Pico 2](https://datasheets.raspberrypi.com/pico/pico-2-datasheet.pdf), Raspberry Pi
+- [NEMA-17 stepper motor, 200 steps/rev, 12 V](https://www.adafruit.com/product/324), Adafruit
+
+Code and course pages:
+
+- [ECE 4760/5730 course page](https://ece4760.github.io/)
+- V. Hunter Adams, [PIO Assembly VGA Driver for RP2040](https://vanhunteradams.com/Pico/VGA/VGA.html)
+- V. Hunter Adams, [RP2040 demo code](https://github.com/vha3/Hunter-Adams-RP2040-Demos)
+- [stm32duino/VL53L4CD](https://github.com/stm32duino/VL53L4CD), ST's VL53L4CD driver
+
+Inspiration:
+
+- M. Marsh, D. Luce, A. Muthiayan, [PicoScope LiDAR visualizer](https://ece4760.github.io/Projects/Spring2025/am2589_dcl252_mpm297/index.html), ECE 4760, Spring 2025
+- Adafruit, [Stepper motor turntable](https://learn.adafruit.com/stepper-motor-turntable/overview)

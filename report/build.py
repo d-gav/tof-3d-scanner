@@ -3,7 +3,8 @@ Builds the ECE 5730 final report: report.md -> <NETIDS>/index.html (+ images),
 checks it against the submission rules, and zips it.
 
     python build.py            build, check, zip
-    python build.py --open     same, then open the page in a browser
+    python build.py --open     same, then serve it on localhost and open it (the
+                               YouTube embed fails with error 153 from file://)
 
 Needs pandoc (https://pandoc.org/installing.html) on PATH or in its default
 install folder. Everything else is the Python standard library.
@@ -14,7 +15,9 @@ Source conventions:
   - YouTube videos are embedded with a raw <iframe> (no video files allowed)
 """
 
+import functools
 import html.parser
+import http.server
 import os
 import re
 import shutil
@@ -168,7 +171,27 @@ def main():
     print(f"built {OUT / 'index.html'}")
     print(f"zipped {zip_path} ({zip_path.stat().st_size // 1024} KB)")
     if "--open" in sys.argv:
-        webbrowser.open((OUT / "index.html").as_uri())
+        serve()
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def serve():
+    handler = functools.partial(QuietHandler, directory=str(OUT))
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 8000), handler)
+    except OSError:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    url = f"http://localhost:{server.server_port}/"
+    print(f"serving {url}  (rebuild in another terminal and refresh; Ctrl+C to stop)", flush=True)
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
