@@ -84,8 +84,6 @@ TODO: block diagram. Put it in `images/` and reference it like this (remove the 
 TODO graphics: double buffering at 60 fps, projecting once per point, splitting the wireframe across both cores.
 
 <!-- area: motor control and estimation -->
-TODO motors: hardware PWM with a time-based step count vs. counting steps in an interrupt; no limit switch.
-
 We chose stepper motors instead of regular DC motors with encoders. A stepper motor is open loop: every pulse moves it a fixed amount, so we know where it is just by knowing how many pulses we sent, with no sensor needed. A DC motor with an encoder is closed loop: the encoder measures where the motor actually is, and a PID controller keeps adjusting the motor until it reaches a target angle. Closed loop is more robust, but it needs an extra sensor and careful tuning. Our turntable never needs to stop at a target angle. It just spins slowly and steadily, and we only need to know where it is each time a reading comes in. Counting pulses already tells us that, so a closed-loop system would have added work without making the scan better. The downside of open loop is that if the motor ever skipped a step, nothing would notice. We avoid that by spinning slowly, keeping the load light, and never suddenly stopping and restarting the table during a scan.
 
 <!-- area: sensor reads -->
@@ -113,6 +111,7 @@ TODO: the VL53L4CD driver port, non-blocking polling on I2C0, `tof_live`, and th
 
 TODO: turntable PWM and the time-based step count (seqlock), the carriage repeating timer, the per-level scan loop with its coverage check, and filing each reading into a [level][slot] cell.
 
+We drove the motor by sending a PWM signal to the TMC2209 driver
 <!-- area: graphics (deg273) -->
 ### Graphics
 
@@ -201,7 +200,14 @@ The group approves the video for inclusion on the course YouTube channel.
 
 # Appendix B: Schematics
 
-TODO: schematic image.
+<figure>
+  <img src="images/scanner_wiring_overview.png" alt="Annotated Pico wiring sketch showing the motor drivers, ToF sensor, VGA board, and three rotary encoders.">
+  <figcaption>
+    Scanner wiring overview. Rotary Encoder 1 controls elevation. Its A terminal connects to GP10 (pin 14), its B terminal connects to GP11 (pin 15) through the RC filter, and COM connects to Pico GND. The detailed schematic below shows the ToF connections used by the firmware, with SDA on GP4 (pin 6) and SCL on GP5 (pin 7).
+  </figcaption>
+</figure>
+
+![Electrical schematic of the Pico 2 connections to the VL53L4CD sensor, stepper motor drivers, VGA resistor DAC, and rotary encoders.](images/scanner_schematic.svg)
 
 # Appendix C: Code
 
@@ -231,5 +237,8 @@ Source: TODO repo link if public.
 - Sensor reads: TODO
 
 # References
+
+- Breakout board overview and pinouts. [Adafruit VL53L4CD guide](https://learn.adafruit.com/adafruit-vl53l4cd-time-of-flight-distance-sensor/overview)
+- Sensor specifications and application schematic. [STMicroelectronics VL53L4CD datasheet](https://www.st.com/resource/en/datasheet/vl53l4cd.pdf)
 
 TODO: datasheets (VL53L4CD, DRV8825, RP2350) and the course pages you used.
