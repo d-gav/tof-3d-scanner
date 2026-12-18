@@ -139,6 +139,7 @@ The scan sequence is controlled with `protothread_scan`, and follows a general s
 3. Stay on the level until the table has made at least one full revolution and every one of the 72 slots has a reading. If some slots are still empty after 3 revolutions, move on anyway.
 4. After the last level (set with `t` or `l`), stop the turntable and return the carriage to $z = 0$.
 
+We drove the motor by sending a PWM signal to the DRV8825 driver
 <!-- area: graphics (deg273) -->
 ### Graphics
 
@@ -238,7 +239,16 @@ The group approves the video for inclusion on the course YouTube channel.
 
 # Appendix B: Schematics
 
-TODO: schematic image.
+<figure>
+  <img src="images/scanner_wiring_overview.png" alt="Annotated Pico wiring sketch showing the motor drivers, ToF sensor, VGA board, and three rotary encoders.">
+  <figcaption>
+    Scanner wiring overview. Rotary Encoder 1 controls elevation. Its A terminal connects to GP10 (pin 14), its B terminal connects to GP11 (pin 15) through the RC filter, and COM connects to Pico GND. The detailed schematic below shows the ToF connections used by the firmware, with SDA on GP4 (pin 6) and SCL on GP5 (pin 7).
+  </figcaption>
+</figure>
+
+<!-- images/scanner_schematic.svg was deleted in the "schematic" commit; restore it or remove this line:
+![Electrical schematic of the Pico 2 connections to the VL53L4CD sensor, stepper motor drivers, VGA resistor DAC, and rotary encoders.](images/scanner_schematic.svg)
+-->
 
 # Appendix C: Code
 
@@ -263,9 +273,9 @@ The full source is on GitHub at [d-gav/tof-3d-scanner](https://github.com/d-gav/
 # Appendix D: Work Distribution
 
 - Graphics: Demetrios Gavalas (deg273)
-- Motor control and estimation: TODO
-- Assembly: TODO
-- Sensor reads: TODO
+- Motor control and estimation: Akmal Rupasingha (ar2346) and Parishee Bajaj (pb587)
+- Assembly: Parishee Bajaj (pb587)
+- Sensor reads: Demetrios Gavalas (deg273)
 
 # References
 
@@ -282,6 +292,8 @@ Code and course pages:
 - V. Hunter Adams, [PIO Assembly VGA Driver for RP2040](https://vanhunteradams.com/Pico/VGA/VGA.html)
 - V. Hunter Adams, [RP2040 demo code](https://github.com/vha3/Hunter-Adams-RP2040-Demos)
 - [stm32duino/VL53L4CD](https://github.com/stm32duino/VL53L4CD), ST's VL53L4CD driver
+- Adafruit, [VL53L4CD breakout guide](https://learn.adafruit.com/adafruit-vl53l4cd-time-of-flight-distance-sensor/overview), for the breakout board and its pinout
+- V. Hunter Adams, [rotary encoder guide](https://vanhunteradams.com/Pico/Galton/Rotary_Encoder.html)
 
 Inspiration:
 
