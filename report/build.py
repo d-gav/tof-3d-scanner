@@ -24,7 +24,7 @@ import webbrowser
 import zipfile
 from pathlib import Path
 
-NETIDS = "deg273_PARTNER"   # concatenated netids of all group members, e.g. deg273_abc123
+NETIDS = "deg273_ar2346_pb587"   # concatenated netids of all group members
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "report.md"
@@ -111,6 +111,8 @@ def check(out_dir):
             cur = cur / part
 
     text = (out_dir / "index.html").read_text(encoding="utf-8")
+    for tag in sorted(set(re.findall(r"&lt;(img|iframe|figure|video)\b", text))):
+        errors.append(f"<{tag}> rendered as text: raw HTML lines must not be indented 4+ spaces")
     todos = len(re.findall(r"\bTODO\b", text))
     if todos:
         warnings.append(f"{todos} TODO(s) left in the report")

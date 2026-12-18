@@ -70,20 +70,35 @@ s &= \frac{f}{d_\text{cam} + \text{depth}}, & (s_x, s_y) &= (320 + x_r s,\; 255 
 \end{aligned}
 $$
 
-TODO: what each step does (yaw, recentering, pitch, perspective divide), the focal length and field of view, and why straight edges stay straight.
+We convert readings from cylindrical $(r, \theta, z)$ points to Cartesian $(x, y, z) coordinates when they are stored. Each needs four trigonometry operations, the $\sin$ and $\cos$ for yaw and pitch. The frame is fixed to the object, with the origin at the bottom of the center axis. $z$ points up the axis and $x$ points on the reference line. 
+
+Yaw is implemented as a 2D rotation of $x$ and $y$ about the table axis. Changing the yaw looks like spinning the object on the turntable. We set $z_c = z - 100$ mm, so yaw is about the camera origin at the center of the turntable rather than at the camera's focal point. Likewise, pitch is a rotation depth and height about the horizontal axis. 
+
+A point at distance $D = d_\text{cam} + \text{depth}$ lands $f/D$ pixels per mm from the screen center. We set a focal length of $f = 700$, with a 620px screen the horizontal feel of view is $\approx 49^\circ$. Points with $D < 10$ are dropped as they are behind the camera. Zooming changes the distance between the camera and the origin. 
 
 ## Logical structure
 
-TODO: block diagram. Put it in `images/` and reference it like this (remove the comment markers):
+<figure>
+  <img src="images/data_flow.svg" alt="Block diagram of the firmware's data flow. On core 1, the VL53L4CD reading, the turntable angle and the carriage height feed file_reading and add_scan_point, which write the shared grid. On core 0, the encoders set the camera, project_points projects the grid to screen coordinates, and both cores draw the wireframe into the VGA frame buffer.">
+  <figcaption>How a reading becomes a pixel. Amber blocks run on core 1, blue blocks on core 0, and the pink grid in the middle is the only data the two sides share. Arrows are labeled with the values that cross them.</figcaption>
+</figure>
 
-<!-- ![System block diagram. The caption goes here.](images/block_diagram.png) -->
+The firmware is split across the RP2350's two cores. Core 1 runs the scan: it reads the sensor, drives the motors, and turns each reading into a point. Core 0 runs the graphics: it projects the points onto the screen and draws them. The only data the two cores share is the `grid` of points (see Graphics), which core 1 only writes to and core 0 only reads from.
+
+Each point comes from three independent sources. `tof_service()` polls the VL53L4CD over I2C without blocking, writes the distance, sigma, and range status into `tof_live`, and increments `count` when a new reading comes in. The turntable angle comes from `turntable_angle_deg()`, which calculates it from the elapsed time and the step rate, and the carriage height comes from `carriage_z_mm()`, which counts every step the carriage takes.
+
+When `count` changes, `file_reading()` checks that the carriage is stopped and the turntable is spinning, then picks the reading's cell in the grid. The level is the height divided by 5 mm, and the slot is the angle at the middle of the 50 ms measurement divided by $5^\circ$. Readings with a sigma at or above the cutoff are dropped. `add_scan_point()` then computes $r$, $x$, $y$, and the color, and writes the point into `grid[level][slot]`.
+
+On core 0, each frame reads the encoders to update yaw, pitch, and zoom, and `project_points()` runs every valid cell through the projection, storing the results in `scr_x`, `scr_y`, and `scr_ok`. The wireframe is split between both cores at row `split_y`: core 0 draws the rows above it and core 1 draws the rows below, synchronized with two semaphores. The sensor gives about 20 readings per second while the screen draws at 60 FPS, and the two aren't synchronized. Since each frame re-projects the whole grid, a new point just shows up on the next frame.
 
 ## Hardware/software tradeoffs
 
-<!-- area: graphics (deg273) -->
-TODO graphics: double buffering at 60 fps, projecting once per point, splitting the wireframe across both cores.
+
+We use double buffered graphics running at 60 FPS, giving a frame time of 16.7 ms to caclulate each frame. Each frame, we iterate over the grid of points and write `scr_x`, `scr_y`, and `scr_ok`, effectively caching the coordinates in memory to save having to recalculate them We found that the 30 FPS mode did not work well for us. 
+
 
 <!-- area: motor control and estimation -->
+
 We chose stepper motors instead of regular DC motors with encoders. A stepper motor is open loop: every pulse moves it a fixed amount, so we know where it is just by knowing how many pulses we sent, with no sensor needed. A DC motor with an encoder is closed loop: the encoder measures where the motor actually is, and a PID controller keeps adjusting the motor until it reaches a target angle. Closed loop is more robust, but it needs an extra sensor and careful tuning. Our turntable never needs to stop at a target angle. It just spins slowly and steadily, and we only need to know where it is each time a reading comes in. Counting pulses already tells us that, so a closed-loop system would have added work without making the scan better. The downside of open loop is that if the motor ever skipped a step, nothing would notice. We avoid that by spinning slowly, keeping the load light, and never suddenly stopping and restarting the table during a scan.
 
 <!-- area: sensor reads -->
@@ -93,29 +108,55 @@ The second tradeoff is how long each reading takes, called the timing budget. A 
 
 ## Standards and patents
 
-TODO: VGA timing, I2C. Note any existing 3D scanner products.
+The display output follows the VGA standard at 640×480 and 60 Hz, using the VGA driver from the course, which generates the horizontal and vertical sync signals with the RP2350's PIO. The ToF sensor communicates over I2C in fast mode at 400 kHz, using ST's VL53L4CD driver ported to the Pico SDK. The debug console is a standard UART at 115200 baud. The VL53L4CD is a Class 1 laser product under IEC 60825-1, so it is eye-safe in normal use and needed no extra precautions.
+
+There are many commercial 3D scanners that work on the same idea of spinning an object on a turntable and measuring it from the side, usually with a laser line and a camera or with structured light. Our scanner is much simpler and lower resolution, and the techniques we used, a turntable, a single-point distance sensor, and stepper motor dead reckoning, are well known. We did not search for patents that might cover the design, and we are not pursuing any patents ourselves.
 
 # Program/Hardware Design
 
 ## Program details
 
-TODO: overview of the threads on each core and how data passes between them (see the Scanner Data Flow diagram).
+The program is built on the course protothreads library, with a separate scheduler on each core. Core 0 runs two threads: `protothread_render`, which draws each frame, and `protothread_serial`, which reads commands from the UART console. Core 1 runs three: `protothread_tof`, which reads the sensor and files each reading into the grid, `protothread_scan`, which moves the motors through a scan, and `wire_helper`, which draws the bottom part of the wireframe for core 0. Before the schedulers start, `main` sets up the VGA output, the sensor, the encoders, and both motors, then launches core 1.
+
+The threads pass data through a few shared variables instead of queues or messages. The sensor thread publishes its latest reading in `tof_live`, the motor modules expose their position through `turntable_angle_deg()` and `carriage_z_mm()`, and the finished points go into the `grid`. The serial thread sets flags like `scan_start_request` and `clear_request` that the core 1 threads check on their next pass. Each of these has one writer, so the only locking needed is in the turntable step count and the wireframe split (see Logical structure).
 
 <!-- area: sensor reads -->
 ### Sensor reads
 
-TODO: the VL53L4CD driver port, non-blocking polling on I2C0, `tof_live`, and the sigma cutoff.
+We used Claude Code to port ST's VL53L4CD ultra lite driver (ULD) to the Pico SDK. The sensor is on I2C0 at 400 kHz. `tof_init()` runs once in main before the threads start. `tof_service()` is called every 2 ms by `protothread_tof`. A service call may not have ready data, in which case the function returns immediately. When a reading is ready, the sensor interrupt is cleared and the distance and sigma values are copied, and then increments a `count` variable. 
 
 <!-- area: motor control and estimation -->
 ### Motor control and scan sequencing
 
-TODO: turntable PWM and the time-based step count (seqlock), the carriage repeating timer, the per-level scan loop with its coverage check, and filing each reading into a [level][slot] cell.
+The STEP pin of the turntable (GPIO 2) is driven at a 50% duty cycle PWM channel. The default scan rate is 100 steps/s which is 1 RPM. `turntable_steps()` computes the count of steps from the time since the turntable rate was last set based on the clock divider and PWM period. Each time the rate changes, the start time, step count, divider, and PWM period are recorded.
+
+The STEP pin of the sensor carriage (GPIO 6) is toggled by a repeating timer . The falling edge updates the position in steps.
+
+The scan sequence is controlled with `protothread_scan`, and follows a general sequence.
+1. Clear the grid, move the carriage to $z = 0$, and start the turntable.
+2. For each level: move up 5 mm, wait 200 ms for the carriage to settle, and reset that level's coverage.
+3. Stay on the level until the table has made at least one full revolution and every one of the 72 slots has a reading. If some slots are still empty after 3 revolutions, move on anyway.
+4. After the last level (set with `t` or `l`), stop the turntable and return the carriage to $z = 0$.
 
 We drove the motor by sending a PWM signal to the TMC2209 driver
 <!-- area: graphics (deg273) -->
 ### Graphics
 
-TODO: the [level][slot] grid as a mesh, cylindrical → Cartesian at insert, per-frame projection, wireframe edges and the edge break, direct frame-buffer line drawing with clipping, the two-core band split, encoders for the camera, and the HUD.
+<!-- TODO: rewrite these draft bullets as prose -->
+
+Points are stored in a fixed size `grid[61][72]` data structure, indexed by height and angle in $5$ mm / $5^\circ$ steps. Each cell in the grid stores 
+- $r$, $\theta$ and $z$
+- cached $x$ and $y$
+- sigma
+- a color
+- a `valid` flag
+`add_scan_point`, on core 1 computes $r$, $x$, and $y$ as well as the color. A memory barrier separates writes to the data fields with the valid bit write, so half-written cells aren't read by core 0. 8 colors are assigned based on the radius field. 
+
+The frame loop `protothread_render` runs on core 0. On each frame it waits for `vsync`, reads from the encoders, and updates the sine and cosine values for the elevation and yaw indicated by the endcoders. Then, it clears the buffer, draws the static parts of the UI, the table circle and axis. Then, it projects every point and draws the dots, and finally it draws text. 
+
+To project the points, we iterate through the `grid` and call `project` on each cell. Points are meshed based on their neighbors in the `grid`, so each cell has an edge with `[l][s+1]`, `[l+1][s]`. Missing or rejected readings have invalid cells, an edge is skipped if its neighbors are not valid. To efficiently draw lines without missing frames we use Bresenham's algorithm along with 4 bit color. For large numbers of points however the frame thread will still miss timing, especially when zoomed in. 
+
+The camera is controlled with 3 rotary encoders for pitch, yaw, and zoom respectively. Interrupts are triggered on the falling edge of terminal A of the encoder, and reads B for the encoder direction. The A pins are debounced with a 10 uf capacitor. 
 
 ## Hardware details
 
@@ -126,7 +167,9 @@ TODO: the [level][slot] grid as a mesh, cylindrical → Cartesian at insert, per
 | 2 | Turntable STEP (DRV8825, PWM) |
 | 4 / 5 | I2C0 SDA / SCL to VL53L4CD |
 | 6 / 7 | Carriage STEP / DIR (DRV8825) |
-| 10 to 15 | Rotary encoders (zoom, elevation, yaw) |
+| 10 / 11 | Pitch (elevation) encoder A / B |
+| 12 / 13 | Zoom encoder A / B |
+| 14 / 15 | Yaw encoder A / B |
 | 16 to 21 | VGA |
 
 : Pin assignments
@@ -138,28 +181,24 @@ TODO: the [level][slot] grid as a mesh, cylindrical → Cartesian at insert, per
   <figcaption><em>Graphic generated by Claude Opus 5.5, prompted with each component and labeled specification.</em></figcaption>
 </figure>
 
-We used a motors to driver our turntable and linear actuator, and for both we used a NEMA-17 stepper motor from Adafruit. We drove both motors using the two Adafruit TMC2209 Stepper Motor Driver Breakout Board. We chose both of these parts because of the extensive documentation and software library Adafruit provided. 
+We used motors to drive our turntable and linear actuator, and for both we used a NEMA-17 stepper motor from Adafruit. We drove both motors using two Adafruit TMC2209 Stepper Motor Driver Breakout Board. We chose both of these parts because of the extensive documentation and software library Adafruit provided. 
 
-The target object is placed on a constantly rotating turntable to allow for it circumferentially scanned. Since our motor was not driving any other gears and would not be placed under unreasonable load, we decided to affix the end of motor shift directly to the center of the turntable. We did this by 3-D printing a disk that we could slot into the end of the shaft and then glued that disk to the bottom of our 3-D printed turntable platform. This way we were able to achieve a 1:1 rotation between the motor and the turntable.
+The target object is placed on a constantly rotating turntable so that it can be scanned all the way around. Since our motor was not driving any other gears and would not be placed under unreasonable load, we decided to affix the end of the motor shaft directly to the center of the turntable. We did this by 3-D printing a disk that we could slot into the end of the shaft and then glued that disk to the bottom of our 3-D printed turntable platform. This way we were able to achieve a 1:1 rotation between the motor and the turntable.
 
-The sensor had to move up and down finite amounts, pausing at each step to get a complete circumferential scan. To achieve this, we needed an accurate linear actuator that would be able to move the same amount in each step without drift. We attached our motor using a shaft coupler to a threaded rod with a lead screw. The lead screw was then attached to a linear guide rail that would allow for the screw to move up or down as the motor rotated but also stay at a constant height/point on the threaded rod when the motor was stationary. The guide rail and the motor + threaded rod system were both screwed onto a plank of wood to provide a strong, portable base and ensure that both that the rod and guide rail were always parallel to each other 
+The sensor had to move up and down finite amounts, pausing at each step to get a complete circumferential scan. To achieve this, we needed an accurate linear actuator that would be able to move the same amount in each step without drift. We attached our motor using a shaft coupler to a threaded rod with a lead screw. The lead screw was then attached to a linear guide rail that would allow for the screw to move up or down as the motor rotated but also stay at a constant height/point on the threaded rod when the motor was stationary. The guide rail and the motor + threaded rod system were both screwed onto a plank of wood to provide a strong, portable base and ensure that the rod and guide rail were always parallel to each other.
 
-The VL53L4CD ToF sensor was clamped in between the 2 metal platforms that screw together to join the lead screw to the linear guide rail. Since the sensor was relatively light we did not need to worry about using any extra mounting. 
+The VL53L4CD ToF sensor was clamped between the 2 metal platforms that screw together to join the lead screw to the linear guide rail. Since the sensor was relatively light we did not need to worry about using any extra mounting. 
 
-We used one breadboard for all of our wiring coming to the RP2350. We connected the wiring coming out of both motors to the drivers on our breadboard. We left the microstep pins disconnected on both of the drivers so each pulse we sent the drivers corresponded with 1/8 of a full step. For the ToF sensor we used a JST PH connector and extended the power & I2C wires to allow for it to connect to the RP2350 on the breader while allowing the sensor to travel to the tallest part of the threaded rod. The breadboard also housed the the VGA DAC that we recieved from a prior lab to allow us to display to the VGA & 3 rotary encoders to allow for the user to zoom in and rotate on 2 different axes. 
+We used one breadboard for all of our wiring coming to the RP2350. We connected the wiring coming out of both motors to the drivers on our breadboard. We left the microstep pins disconnected on both of the drivers so each pulse we sent the drivers corresponded with 1/8 of a full step. For the ToF sensor we used a JST PH connector and extended the power & I2C wires to allow for it to connect to the RP2350 on the breadboard while allowing the sensor to travel to the tallest part of the threaded rod. The breadboard also housed the VGA DAC that we received from a prior lab, which let us drive the VGA display, and 3 rotary encoders that let the user zoom in and rotate on 2 different axes.
 
 We used a 12V power supply to drive each of the motors since we were surpassing current limit if we drove both motors with the same supply. The ToF sensor was powered off the 3.3V output on the RP2350. 
 
 ## Things that didn't work
 
-<!-- area: graphics (deg273) -->
-- TODO graphics: frame overruns and flicker before the fast line and core split, ghosting, encoder glitches.
-
-<!-- area: motor control and estimation -->
-- TODO motors: losing step counts at high step rates, the 200 vs. 1600 steps per revolution confusion.
+We had to make several optimizations for the graphics to draw to the screen fast enough. For one, the library's line drawing was too slow for full wireframe animations. We ameliorated this by writing lines directly into the frame buffer using Bresenham's line algorithm. Still, frames will overrun when the mess is zoomed in as long lines run off the screen. We add an option to disable meshing for more performant rendering of large meshes.
 
 <!-- area: assembly -->
-We initially tried to follow this Adafruit guide (https://learn.adafruit.com/stepper-motor-turntable/overview) to create a turntable since all the CAD files were available us to print. After we printed out all of our parts we realized the stepper motor that we were using was to tall for the casing and also we needed to harvest a part from an IKEA Lazy Susan that we did not have. After re-assessing and realizing that we wouldn't be putting a huge load on the turn table we decided to simply glue our motor shaft to the same turntable platform that we had printed earlier.
+We initially tried to follow this Adafruit guide (https://learn.adafruit.com/stepper-motor-turntable/overview) to create a turntable since all the CAD files were available for us to print. After we printed out all of our parts we realized the stepper motor that we were using was too tall for the casing and also we needed to harvest a part from an IKEA Lazy Susan that we did not have. After re-assessing and realizing that we wouldn't be putting a huge load on the turn table we decided to simply glue our motor shaft to the same turntable platform that we had printed earlier.
 
 
 <!-- area: sensor reads -->
@@ -169,26 +208,17 @@ We initially tried to follow this Adafruit guide (https://learn.adafruit.com/ste
 
 <figure class="results-figure">
   <div class="figure-pair" role="group" aria-label="Bottle and point cloud comparison" tabindex="0">
-    <img src="images/bottle_on_turntable.jpg" width="1070" height="1146" alt="A blue whiteboard cleaner spray bottle on the scanner's yellow turntable.">
-    <img src="images/bottle_point_cloud.jpg" width="900" height="1106" alt="The VGA display showing colored scan points that trace the bottle's body, neck, and spray head.">
+<img src="images/bottle_on_turntable.jpg" width="1070" height="1146" alt="A blue whiteboard cleaner spray bottle on the scanner's yellow turntable.">
+<img src="images/bottle_point_cloud.jpg" width="900" height="1106" alt="The VGA display showing colored scan points that trace the bottle's body, neck, and spray head.">
   </div>
   <figcaption>The whiteboard cleaner bottle on the turntable and its completed point cloud in dots mode.</figcaption>
 </figure>
 
-TODO: scans of a few objects, with photos of the object next to screenshots of the scan.
 
-<!-- area: sensor reads -->
-TODO accuracy: measured vs. true dimensions, noise (sigma) on flat vs. curved surfaces.
-
-<!-- area: motor control and estimation -->
-TODO timing: scan time vs. resolution and turntable speed, slot coverage per revolution.
-
-<!-- area: graphics (deg273) -->
-TODO rendering: frame time and overruns vs. point count and zoom (from the on-screen timing line).
+The frame for a full scan at default zoom and rotation with meshing is 14,487 us. With meshing disabled, this dips to 9,210 us. 
 
 # Conclusions
-
-TODO: how the results compared with what you expected, and what you'd change next time.
+Overall, we were impressed with our results, as we were able to get a system that worked very close to our initial proposal. The limitations of the system were primarily based on the quality of the ToF sensor readings which we expected going in. An unexpected challenge was assembling the rig. It took some time to decide on a design that worked. Ultimately it limited the quality of the finished scan and made the system harder to use: we had to manually align the sensor with the turntable center each time, which was a time-consuming and error-prone process.
 
 TODO: intellectual property: the code you reused (ST VL53L4CD ULD driver, BSD-3; V. Hunter Adams' VGA and protothreads libraries).
 
